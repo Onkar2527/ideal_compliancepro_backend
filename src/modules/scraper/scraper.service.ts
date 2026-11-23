@@ -4,6 +4,8 @@ import { CircularsService } from '../circulars/circulars.service';
 import * as cheerio from 'cheerio';
 import axios from 'axios';
 import puppeteer from 'puppeteer';
+import * as fs from 'fs';
+import * as path from 'path';
 
 @Injectable()
 export class ScraperService implements OnModuleInit {
@@ -21,7 +23,7 @@ export class ScraperService implements OnModuleInit {
       this.logger.log('Scraper is disabled (ENABLE_SCRAPER=false). This instance will only run as a background worker.');
       return;
     }
-    this.logger.log('Starting continuous RBI scraping service (Historical + Live)...');
+    this.logger.log('Starting continuous RBI & NABARD scraping service (Historical + Live)...');
     this.startContinuousScraping();
   }
 
@@ -37,6 +39,10 @@ export class ScraperService implements OnModuleInit {
     let isInitialRun = true;
     while (true) {
       try {
+        // Scrape NABARD circulars for current year
+        await this.scrapeNabardCirculars();
+
+        // Scrape RBI circulars
         if (isInitialRun) {
           await this.fetchHistoricalCirculars();
           isInitialRun = false;
@@ -48,7 +54,7 @@ export class ScraperService implements OnModuleInit {
       } catch (err: any) {
         this.logger.error('Error in scraping loop', err.stack);
       }
-      // Wait for 6 hours before scraping the default page again
+      // Wait for 6 hours before scraping again
       await new Promise(resolve => setTimeout(resolve, 6 * 60 * 60 * 1000));
     }
   }
@@ -280,6 +286,188 @@ export class ScraperService implements OnModuleInit {
          ON CONFLICT (authority_name) 
          DO UPDATE SET last_processed_date = $1, updated_at = CURRENT_TIMESTAMP
        `, [newestDate.toISOString().split('T')[0]]);
+    }
+  }
+
+  async scrapeNabardCirculars(targetYear?: number) {
+    const yearToScrape = targetYear || new Date().getFullYear();
+    const nabardUrl = 'https://www.nabard.org/circulars.aspx?cid=504&id=24';
+    this.logger.log(`[NABARD] Scraping circulars for year ${yearToScrape} from ${nabardUrl}...`);
+
+    const backendRoot = process.cwd();
+    const nabardDir = path.join(backendRoot, 'nabard_circular');
+    const uploadsNabardDir = path.join(backendRoot, 'uploads', 'nabard_circular');
+    if (!fs.existsSync(nabardDir)) fs.mkdirSync(nabardDir, { recursive: true });
+    if (!fs.existsSync(uploadsNabardDir)) fs.mkdirSync(uploadsNabardDir, { recursive: true });
+
+    let authority = await this.db.findOne("SELECT id FROM authority WHERE name ILIKE '%NABARD%' LIMIT 1");
+    if (!authority) {
+      const authRes = await this.db.query("INSERT INTO authority (name, source_url) VALUES ($1, $2) RETURNING id", [
+        'National Bank for Agriculture and Rural Development (NABARD)',
+        'https://www.nabard.org/'
+      ]);
+      authority = authRes.rows[0];
+    }
+
+    const monthMap: Record<string, string> = {
+      january: '01', february: '02', march: '03', april: '04',
+      may: '05', june: '06', july: '07', august: '08',
+      september: '09', october: '10', november: '11', december: '12',
+      jan: '01', feb: '02', mar: '03', apr: '04', jun: '06', jul: '07',
+      aug: '08', sep: '09', sept: '09', oct: '10', nov: '11', dec: '12'
+    };
+
+    try {
+      const response = await axios.get(nabardUrl, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+        },
+        timeout: 30000
+      });
+
+      const $ = cheerio.load(response.data);
+      const rows = $('.circulars_row');
+      this.logger.log(`[NABARD] Found ${rows.length} date groups on circular page.`);
+
+      let newestDate: Date | null = null;
+
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        const rawDate = $(row).find('.circulars_date, [id*="lblPDate"]').text().trim();
+        const dateLine = rawDate.split('\n')[0].trim().replace(/\s+/g, ' ');
+
+        let circularDate: Date | null = null;
+        const dmyMatch = dateLine.match(/^(\d{1,2})[\s\-]+([a-zA-Z]+)[\s\-]+(\d{4})/);
+        if (dmyMatch) {
+          const d = dmyMatch[1].padStart(2, '0');
+          const m = monthMap[dmyMatch[2].toLowerCase()];
+          const y = dmyMatch[3];
+          if (m) circularDate = new Date(`${y}-${m}-${d}T00:00:00Z`);
+        } else {
+          const numMatch = dateLine.match(/^(\d{1,2})[.\-\/](\d{1,2})[.\-\/](\d{4})/);
+          if (numMatch) {
+            const d = numMatch[1].padStart(2, '0');
+            const m = numMatch[2].padStart(2, '0');
+            const y = numMatch[3];
+            circularDate = new Date(`${y}-${m}-${d}T00:00:00Z`);
+          }
+        }
+
+        if (!circularDate || isNaN(circularDate.getTime())) continue;
+
+        // Strictly filter for target year
+        if (circularDate.getFullYear() !== yearToScrape) continue;
+
+        const details = $(row).find('.circulars_details');
+        for (let j = 0; j < details.length; j++) {
+          const detail = details[j];
+          const linkEl = $(detail).find('.circulars_name a.pdfLink').first();
+          let title = linkEl.text().replace(/\s+/g, ' ').trim();
+          if (!title) {
+            title = $(detail).find('.circulars_name').text().replace(/\s+/g, ' ').trim();
+          }
+          if (title.length > 20 && title.slice(0, Math.floor(title.length / 2)).trim() === title.slice(Math.floor(title.length / 2)).trim()) {
+            title = title.slice(0, Math.floor(title.length / 2)).trim();
+          }
+
+          let href = linkEl.attr('href') || $(detail).find('a[href*=".pdf"]').first().attr('href') || '';
+          if (!href) continue;
+
+          const fullPdfUrl = href.startsWith('http') ? href : `https://www.nabard.org${href.startsWith('/') ? '' : '/'}${href}`;
+          const originalFileName = href.split('/').pop() || 'circular.pdf';
+
+          const cirMatch = originalFileName.match(/cir[_\s-]*([0-9]+)/i);
+          const referenceNo = cirMatch ? `NABARD Cir No. ${cirMatch[1]}` : null;
+
+          const dbTitle = title.length > 490 ? title.substring(0, 487) + '...' : title;
+
+          const exists = await this.db.findOne(
+            `SELECT id FROM circular WHERE authority_id = $1 AND (title = $2 OR (reference_no IS NOT NULL AND reference_no = $3))`,
+            [authority.id, dbTitle, referenceNo]
+          );
+
+          if (exists) continue;
+
+          // Download PDF
+          let pdfBuffer: Buffer | null = null;
+          try {
+            const pdfRes = await axios.get(fullPdfUrl, {
+              responseType: 'arraybuffer',
+              headers: {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+              },
+              timeout: 30000
+            });
+            pdfBuffer = Buffer.from(pdfRes.data);
+          } catch (e: any) {
+            this.logger.warn(`[NABARD] Failed to fetch PDF for ${title}: ${e.message}`);
+          }
+
+          const dateStr = circularDate.toISOString().split('T')[0];
+          const yearStr = circularDate.getFullYear().toString();
+          const monthStr = (circularDate.getMonth() + 1).toString().padStart(2, '0');
+          const sanitize = (s: string) => s.replace(/[^a-zA-Z0-9_\-\.]/g, '_').replace(/_+/g, '_');
+          const shortTitle = sanitize(title.substring(0, 60));
+          const descriptiveName = `${dateStr}_${referenceNo ? sanitize(referenceNo) + '_' : ''}${shortTitle}.pdf`;
+
+          const targetUploadsMonthDir = path.join(uploadsNabardDir, yearStr, monthStr);
+          const targetRootMonthDir = path.join(nabardDir, yearStr, monthStr);
+
+          if (!fs.existsSync(targetUploadsMonthDir)) fs.mkdirSync(targetUploadsMonthDir, { recursive: true });
+          if (!fs.existsSync(targetRootMonthDir)) fs.mkdirSync(targetRootMonthDir, { recursive: true });
+
+          if (pdfBuffer) {
+            try {
+              fs.writeFileSync(path.join(targetRootMonthDir, descriptiveName), pdfBuffer);
+              fs.writeFileSync(path.join(targetUploadsMonthDir, descriptiveName), pdfBuffer);
+            } catch (err: any) {
+              this.logger.warn(`[NABARD] Error saving local copy to nabard_circular: ${err.message}`);
+            }
+
+            const relativePdfUrl = `/uploads/nabard_circular/${yearStr}/${monthStr}/${descriptiveName}`;
+
+            try {
+              const circResult = await this.circularsService.create({
+                authority_id: authority.id,
+                reference_no: referenceNo || undefined,
+                title: dbTitle,
+                published_date: dateStr,
+                description: title,
+                portal_website: fullPdfUrl,
+                pdf_url: relativePdfUrl,
+                is_withdrawn: false,
+                is_applicable: true,
+                is_active: true,
+              }, { emitProcessing: false });
+
+              await this.db.query(
+                `INSERT INTO circular_file (circular_id, file_name, file_url, mime_type)
+                 VALUES ($1, $2, $3, $4)`,
+                [circResult.id, descriptiveName, relativePdfUrl, 'application/pdf']
+              );
+
+              this.logger.log(`[NABARD] Successfully processed circular: ${title}`);
+            } catch (err: any) {
+              this.logger.error(`[NABARD] Failed to insert circular ${title}: ${err.message}`);
+            }
+          }
+
+          if (!newestDate || circularDate > newestDate) {
+            newestDate = circularDate;
+          }
+        }
+      }
+
+      if (newestDate) {
+        await this.db.query(`
+          INSERT INTO scraper_state (authority_name, last_processed_date)
+          VALUES ('NABARD', $1)
+          ON CONFLICT (authority_name)
+          DO UPDATE SET last_processed_date = $1, updated_at = CURRENT_TIMESTAMP
+        `, [newestDate.toISOString().split('T')[0]]);
+      }
+    } catch (err: any) {
+      this.logger.error(`[NABARD] Error scraping NABARD circulars: ${err.message}`);
     }
   }
 }

@@ -17,6 +17,7 @@
     "test:cov": "jest --coverage",
     "test:debug": "node --inspect-brk -r tsconfig-paths/register -r ts-node/register node_modules/jest/bin/jest --runInBand",
     "test:e2e": "jest --config ./test/jest-e2e.json",
+    "scrape:nabard": "node scripts/scrape-nabard.js",
     "check-db": "node C:\\Users\\sonal\\.gemini\\antigravity-ide\\brain\\a88bb92a-0812-4c9d-b5ea-92d845f621ed\\scratch\\query_db.js"
   },
   "engines": {
