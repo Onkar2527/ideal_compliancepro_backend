@@ -31,18 +31,37 @@ export class AuthoritiesService {
   }
 
   async update(id: number, updateAuthorityDto: UpdateAuthorityDto) {
+    const fields: string[] = [];
+    const values: any[] = [];
+    let paramIndex = 1;
+
+    if (updateAuthorityDto.name !== undefined) {
+      fields.push(`name = $${paramIndex}`);
+      values.push(updateAuthorityDto.name);
+      paramIndex++;
+    }
+
+    if (updateAuthorityDto.source_url !== undefined) {
+      const url = typeof updateAuthorityDto.source_url === 'string'
+        ? updateAuthorityDto.source_url.trim()
+        : updateAuthorityDto.source_url;
+      fields.push(`source_url = $${paramIndex}`);
+      values.push(url ? url : null);
+      paramIndex++;
+    }
+
+    if (fields.length === 0) {
+      return this.findOne(id);
+    }
+
+    values.push(id);
     const query = `
       UPDATE authority
-      SET name = COALESCE($1, name),
-          source_url = COALESCE($2, source_url)
-      WHERE id = $3
+      SET ${fields.join(', ')}
+      WHERE id = $${paramIndex}
       RETURNING *
     `;
-    const result = await this.db.query(query, [
-      updateAuthorityDto.name || null,
-      updateAuthorityDto.source_url || null,
-      id
-    ]);
+    const result = await this.db.query(query, values);
     return result.rows[0];
   }
 

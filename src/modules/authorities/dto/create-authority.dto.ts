@@ -7,5 +7,5 @@ export class CreateAuthorityDto {
 
   @IsString()
   @IsOptional()
-  source_url?: string;
+  source_url?: string | null;
 }
