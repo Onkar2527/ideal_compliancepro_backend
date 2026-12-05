@@ -2,6 +2,7 @@ import { Injectable, UnauthorizedException, BadRequestException, NotFoundExcepti
 import { JwtService } from '@nestjs/jwt';
 import { UsersService } from '../users/users.service';
 import * as bcrypt from 'bcrypt';
+import * as crypto from 'crypto';
 import { EmailService } from '../../core/email/email.service';
 import { DatabaseService } from '../../core/database/database.service';
 
@@ -17,12 +18,70 @@ export class AuthService {
     { code: string; expires: number }
   >();
 
+  private readonly rsaKeyId: string;
+  private readonly rsaPublicKeyPem: string;
+  private readonly rsaPrivateKey: crypto.KeyObject;
+  private readonly rsaModulusHex: string;
+  private readonly rsaExponentHex: string;
+
   constructor(
     private readonly usersService: UsersService,
     private readonly jwtService: JwtService,
     private readonly emailService: EmailService,
     private readonly db: DatabaseService,
-  ) {}
+  ) {
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+    });
+    this.rsaPrivateKey = privateKey;
+    this.rsaPublicKeyPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+    const jwk = publicKey.export({ format: 'jwk' });
+    this.rsaModulusHex = Buffer.from(jwk.n as string, 'base64url').toString('hex');
+    this.rsaExponentHex = Buffer.from(jwk.e as string, 'base64url').toString('hex');
+    this.rsaKeyId = crypto.createHash('sha256').update(this.rsaPublicKeyPem).digest('hex').slice(0, 16);
+  }
+
+  getPublicKey() {
+    return {
+      keyId: this.rsaKeyId,
+      algorithm: 'RSA-OAEP-256',
+      publicKeyPem: this.rsaPublicKeyPem,
+      modulusHex: this.rsaModulusHex,
+      exponentHex: this.rsaExponentHex,
+    };
+  }
+
+  private resolvePassword(rawPassword: string): string {
+    if (typeof rawPassword !== 'string' || !rawPassword.startsWith('enc:v1:')) {
+      return rawPassword;
+    }
+
+    const rest = rawPassword.slice('enc:v1:'.length);
+    const sepIdx = rest.indexOf(':');
+    if (sepIdx <= 0) {
+      throw new BadRequestException({ message: 'Invalid encrypted password format', code: 'AUTH_KEY_EXPIRED' });
+    }
+
+    const keyId = rest.slice(0, sepIdx);
+    const cipherB64 = rest.slice(sepIdx + 1);
+    if (keyId !== this.rsaKeyId) {
+      throw new BadRequestException({ message: 'Login security key expired. Retrying...', code: 'AUTH_KEY_EXPIRED' });
+    }
+
+    try {
+      const decrypted = crypto.privateDecrypt(
+        {
+          key: this.rsaPrivateKey,
+          padding: crypto.constants.RSA_PKCS1_OAEP_PADDING,
+          oaepHash: 'sha256',
+        },
+        Buffer.from(cipherB64, 'base64'),
+      );
+      return decrypted.toString('utf8');
+    } catch {
+      throw new BadRequestException({ message: 'Failed to decrypt credentials. Please try again.', code: 'AUTH_KEY_EXPIRED' });
+    }
+  }
 
   async validateUser(username: string, pass: string): Promise<any> {
     const user = await this.usersService.findByUsername(username);
@@ -58,10 +117,11 @@ export class AuthService {
     ipAddress?: string,
     enable2fa?: boolean,
   ) {
+    const resolvedPass = this.resolvePassword(pass);
     console.log(
       `[AuthService] Login attempt for user: "${username}", enable2fa: ${enable2fa}`,
     );
-    const user = await this.validateUser(username, pass);
+    const user = await this.validateUser(username, resolvedPass);
 
     if (enable2fa) {
       const email = user.email;
@@ -257,7 +317,8 @@ export class AuthService {
 
     this.resetOtpStore.delete(username);
 
-    const hash = await bcrypt.hash(newPassword, 10);
+    const resolvedNewPassword = this.resolvePassword(newPassword);
+    const hash = await bcrypt.hash(resolvedNewPassword, 10);
     const query = `
       UPDATE users 
       SET password_hash = $1, updated_at = CURRENT_TIMESTAMP
@@ -269,6 +330,8 @@ export class AuthService {
   }
 
   async resetPasswordByLastPassword(username: string, lastPassword: string, newPassword: string) {
+    const resolvedLastPassword = this.resolvePassword(lastPassword);
+    const resolvedNewPassword = this.resolvePassword(newPassword);
     const user = await this.usersService.findByUsername(username);
     if (!user) {
       throw new NotFoundException(`Employee code "${username}" not found`);
@@ -281,16 +344,16 @@ export class AuthService {
         user.password_hash.startsWith('$2b$') ||
         user.password_hash.startsWith('$2y$'))
     ) {
-      isValid = await bcrypt.compare(lastPassword, user.password_hash);
+      isValid = await bcrypt.compare(resolvedLastPassword, user.password_hash);
     } else {
-      isValid = lastPassword === user.password_hash;
+      isValid = resolvedLastPassword === user.password_hash;
     }
 
     if (!isValid) {
       throw new BadRequestException('Invalid last password');
     }
 
-    const hash = await bcrypt.hash(newPassword, 10);
+    const hash = await bcrypt.hash(resolvedNewPassword, 10);
     const query = `
       UPDATE users 
       SET password_hash = $1, updated_at = CURRENT_TIMESTAMP
@@ -307,7 +370,8 @@ export class AuthService {
       throw new NotFoundException(`User with employee code "${username}" not found`);
     }
 
-    const hash = await bcrypt.hash(newPassword, 10);
+    const resolvedNewPassword = this.resolvePassword(newPassword);
+    const hash = await bcrypt.hash(resolvedNewPassword, 10);
     const query = `
       UPDATE users 
       SET password_hash = $1, updated_at = CURRENT_TIMESTAMP

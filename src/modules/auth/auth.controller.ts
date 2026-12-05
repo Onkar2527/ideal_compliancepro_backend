@@ -1,10 +1,16 @@
-import { Controller, Post, Body, HttpCode, HttpStatus, Req } from '@nestjs/common';
+import { Controller, Get, Post, Body, HttpCode, HttpStatus, Req } from '@nestjs/common';
 import { AuthService } from './auth.service';
 import { Public } from '../../core/auth/public.decorator';
 
 @Controller('auth')
 export class AuthController {
   constructor(private readonly authService: AuthService) {}
+
+  @Get('public-key')
+  @Public()
+  getPublicKey() {
+    return this.authService.getPublicKey();
+  }
 
   @Post('login')
   @HttpCode(HttpStatus.OK)

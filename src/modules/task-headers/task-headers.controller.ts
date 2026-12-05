@@ -1,9 +1,11 @@
 import { Controller, Get, Post, Put, Delete, Body, Param } from '@nestjs/common';
 import { TaskHeadersService } from './task-headers.service';
+import { CreateTaskHeaderDto } from './dto/create-task-header.dto';
+import { UpdateTaskHeaderDto } from './dto/update-task-header.dto';
 
 @Controller('task-headers')
 export class TaskHeadersController {
-  constructor(private readonly taskHeadersService: TaskHeadersService) {}
+  constructor(private readonly taskHeadersService: TaskHeadersService) { }
 
   @Get()
   findAll() {
@@ -16,13 +18,13 @@ export class TaskHeadersController {
   }
 
   @Post()
-  create(@Body('name') name: string) {
-    return this.taskHeadersService.create(name);
+  create(@Body() createTaskHeaderDto: CreateTaskHeaderDto) {
+    return this.taskHeadersService.create(createTaskHeaderDto);
   }
 
   @Put(':id')
-  update(@Param('id') id: string, @Body('name') name: string) {
-    return this.taskHeadersService.update(+id, name);
+  update(@Param('id') id: string, @Body() updateTaskHeaderDto: UpdateTaskHeaderDto) {
+    return this.taskHeadersService.update(+id, updateTaskHeaderDto);
   }
 
   @Delete(':id')
