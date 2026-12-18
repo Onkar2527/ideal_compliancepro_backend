@@ -6,11 +6,18 @@ import { OnEvent } from '@nestjs/event-emitter';
 @Injectable()
 export class NotificationsService {
   private readonly logger = new Logger(NotificationsService.name);
+  private createdByColumnEnsured = false;
 
   constructor(
     private readonly db: DatabaseService,
     private readonly emailService: EmailService
-  ) {}
+  ) { }
+
+  private async ensureCreatedByColumn(): Promise<void> {
+    if (this.createdByColumnEnsured) return;
+    await this.db.query(`ALTER TABLE notification ADD COLUMN IF NOT EXISTS created_by VARCHAR(255);`).catch(() => {});
+    this.createdByColumnEnsured = true;
+  }
 
   /**
    * Fetch notifications for a given authenticated user.
@@ -18,6 +25,7 @@ export class NotificationsService {
    * - Branch users      → notifications scoped to their branch_id
    */
   async getNotificationsForUser(userId: string, role: string, branchId: number | null) {
+    await this.ensureCreatedByColumn();
     let query: string;
     let args: any[];
 
@@ -94,7 +102,7 @@ export class NotificationsService {
     }
 
     // Ensure created_by column exists
-    await this.db.query(`ALTER TABLE notification ADD COLUMN IF NOT EXISTS created_by VARCHAR(255);`).catch(() => {});
+    await this.ensureCreatedByColumn();
 
     const query = `
       INSERT INTO notification (branch_id, user_id, title, message, created_by)
@@ -246,7 +254,7 @@ export class NotificationsService {
         );
         const branchInfo = branchRes.rows[0];
         const branchName = branchInfo?.name || 'Department / Branch';
-        
+
         // Target Head Branch/Department ID (if sub-department, use parent_id so only head receives it)
         const headBranchId = branchInfo?.parent_id ? branchInfo.parent_id : payload.branchId;
 
@@ -562,7 +570,7 @@ export class NotificationsService {
     const title = `Task Proposed Date ${statusText}`;
     const message = `The proposed due date for task "${payload.taskDescription}" in "${payload.taskSetName}" has been ${statusText.toLowerCase()}.${payload.remark ? ' Remarks: "' + payload.remark + '"' : ''}`;
     const emailSubject = `[Timeline ${statusText}] ${payload.taskSetName} - ${payload.taskDescription}`;
-    
+
     try {
       const branchId = payload.branchId;
       const branchRes = await this.db.query(`SELECT parent_id FROM branch_dept WHERE id = $1`, [branchId]);
@@ -600,7 +608,7 @@ export class NotificationsService {
     const title = 'Message from Compliance Officer';
     const msg = `Regarding "${payload.taskSetName}" (Due: ${payload.timelineDate}): ${payload.message}`;
     const emailSubject = `[Notice] Message regarding ${payload.taskSetName}`;
-    
+
     try {
       const branchRes = await this.db.query(`SELECT parent_id FROM branch_dept WHERE id = $1`, [payload.branchId]);
       const headBranchId = branchRes.rows[0]?.parent_id || payload.branchId;
@@ -616,9 +624,9 @@ export class NotificationsService {
       );
       for (const row of usersResult.rows) {
         this.emailService.sendMail(
-          row.email, 
-          emailSubject, 
-          msg, 
+          row.email,
+          emailSubject,
+          msg,
           this.buildEmailHtml(title, msg, [
             { label: 'Task Set', value: payload.taskSetName },
             { label: 'Due Date', value: payload.timelineDate }
