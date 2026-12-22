@@ -401,6 +401,7 @@ dist
 *.example
 
 scripts/
-/uploads
-
+uploads/
+nabard_circular/
+nabard_circular/
 *.zip

@@ -1,4 +1,4 @@
-import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { DatabaseService } from '../../core/database/database.service';
 import { CircularsService } from '../circulars/circulars.service';
 import * as cheerio from 'cheerio';
@@ -10,6 +10,7 @@ import * as path from 'path';
 @Injectable()
 export class ScraperService implements OnModuleInit {
   private readonly logger = new Logger(ScraperService.name);
+  private isRbiScraping = false;
 
   constructor(
     private readonly db: DatabaseService,
@@ -59,11 +60,121 @@ export class ScraperService implements OnModuleInit {
     }
   }
 
-  private async fetchHistoricalCirculars() {
+  async getRbiStatus() {
+    const state = await this.db.findOne('SELECT * FROM scraper_state WHERE authority_name = $1', ['RBI']);
+    return {
+      running: this.isRbiScraping,
+      last_processed_date: state?.last_processed_date || null,
+      updated_at: state?.updated_at || null,
+    };
+  }
+
+  private parseDateBound(input: string, isEnd: boolean): Date | null {
+    const trimmed = String(input || '').trim();
+    if (!trimmed) return null;
+
+    // YYYY-MM-DD
+    const ymd = trimmed.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+    if (ymd) {
+      const y = parseInt(ymd[1], 10);
+      const m = parseInt(ymd[2], 10) - 1;
+      const d = parseInt(ymd[3], 10);
+      return new Date(Date.UTC(y, m, d, isEnd ? 23 : 0, isEnd ? 59 : 0, isEnd ? 59 : 0));
+    }
+
+    // MM-YYYY or MM/YYYY (e.g., 01-2017 to 12-2017)
+    const my = trimmed.match(/^(\d{1,2})[-\/](\d{4})$/);
+    if (my) {
+      const m = parseInt(my[1], 10) - 1;
+      const y = parseInt(my[2], 10);
+      if (m < 0 || m > 11) return null;
+      const d = isEnd ? new Date(Date.UTC(y, m + 1, 0)).getUTCDate() : 1;
+      return new Date(Date.UTC(y, m, d, isEnd ? 23 : 0, isEnd ? 59 : 0, isEnd ? 59 : 0));
+    }
+
+    // YYYY
+    const yr = trimmed.match(/^(\d{4})$/);
+    if (yr) {
+      const y = parseInt(yr[1], 10);
+      return isEnd
+        ? new Date(Date.UTC(y, 11, 31, 23, 59, 59))
+        : new Date(Date.UTC(y, 0, 1, 0, 0, 0));
+    }
+
+    return null;
+  }
+
+  async triggerRbiScrapeRange(startDateInput?: string, endDateInput?: string) {
+    if (this.isRbiScraping) {
+      return {
+        started: false,
+        message: 'RBI scraper is already running. Check GET /scraper/rbi/status.',
+      };
+    }
+
+    const startDate = startDateInput
+      ? this.parseDateBound(startDateInput, false)
+      : new Date(Date.UTC(2017, 0, 1, 0, 0, 0));
+    const endDate = endDateInput
+      ? this.parseDateBound(endDateInput, true)
+      : new Date();
+
+    if (!startDate || isNaN(startDate.getTime())) {
+      throw new BadRequestException('Invalid start_date. Use YYYY-MM-DD (e.g. 2017-01-01) or MM-YYYY (e.g. 01-2017).');
+    }
+    if (!endDate || isNaN(endDate.getTime())) {
+      throw new BadRequestException('Invalid end_date. Use YYYY-MM-DD (e.g. 2017-12-31) or MM-YYYY (e.g. 12-2017).');
+    }
+    if (startDate > endDate) {
+      throw new BadRequestException('start_date must be before or equal to end_date.');
+    }
+
+    const startIso = startDate.toISOString().split('T')[0];
+    const endIso = endDate.toISOString().split('T')[0];
+
+    this.logger.log(`[Manual Trigger] Starting RBI scrape for ${startIso} to ${endIso}...`);
+    this.fetchHistoricalCirculars({ startDate, endDate }).catch(err => {
+      this.logger.error(`[Manual Trigger] RBI scrape failed: ${err.message}`, err.stack);
+    });
+
+    return {
+      started: true,
+      start_date: startIso,
+      end_date: endIso,
+      message: `RBI scraping started in background for ${startIso} to ${endIso}. Tasks and amendments will be queued automatically.`,
+    };
+  }
+
+  private getBrowserExecutablePath(): string | undefined {
+    const candidatePaths = [
+      process.env.PUPPETEER_EXECUTABLE_PATH,
+      'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+      'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+      'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+      'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+    ].filter((p): p is string => !!p && fs.existsSync(p));
+    return candidatePaths[0];
+  }
+
+  private async fetchHistoricalCirculars(range?: { startDate: Date; endDate: Date }) {
+    if (this.isRbiScraping) {
+      this.logger.warn('RBI historical scraping is already in progress, skipping duplicate run.');
+      return;
+    }
+    this.isRbiScraping = true;
     this.logger.log('Starting historical scraping using Puppeteer...');
     const puppeteerModule = await import('puppeteer');
     const puppeteer = puppeteerModule.default || puppeteerModule;
-    const browser = await puppeteer.launch({ headless: true, args: ['--no-sandbox', '--disable-setuid-sandbox'] });
+    const executablePath = this.getBrowserExecutablePath();
+    if (executablePath) {
+      this.logger.log(`Using browser executable: ${executablePath}`);
+    }
+
+    const browser = await puppeteer.launch({
+      headless: true,
+      ...(executablePath ? { executablePath } : {}),
+      args: ['--no-sandbox', '--disable-setuid-sandbox'],
+    });
     try {
       const page = await browser.newPage();
       await page.goto('https://www.rbi.org.in/Scripts/BS_CircularIndexDisplay.aspx', { waitUntil: 'networkidle2' });
@@ -82,15 +193,28 @@ export class ScraperService implements OnModuleInit {
       this.logger.log(`Found active years to scrape: ${years.join(', ')}`);
       years.sort((a, b) => parseInt(a) - parseInt(b));
 
-      const state = await this.db.findOne('SELECT * FROM scraper_state WHERE authority_name = $1', ['RBI']);
-      const lastProcessedDate = state?.last_processed_date ? new Date(state.last_processed_date) : null;
-      let startYear = 0;
-      if (lastProcessedDate) {
-        startYear = lastProcessedDate.getFullYear();
-        this.logger.log(`Found last_processed_date: ${lastProcessedDate.toISOString()}. Resuming from year ${startYear}.`);
+      let startYear = 2017;
+      let endYear = new Date().getUTCFullYear();
+
+      if (range) {
+        startYear = range.startDate.getUTCFullYear();
+        endYear = range.endDate.getUTCFullYear();
+        this.logger.log(`Scraping custom date range: ${range.startDate.toISOString().split('T')[0]} to ${range.endDate.toISOString().split('T')[0]}`);
+      } else {
+        const state = await this.db.findOne('SELECT * FROM scraper_state WHERE authority_name = $1', ['RBI']);
+        const lastProcessedDate = state?.last_processed_date ? new Date(state.last_processed_date) : null;
+        if (lastProcessedDate) {
+          startYear = Math.max(2017, lastProcessedDate.getFullYear());
+          this.logger.log(`Found last_processed_date: ${lastProcessedDate.toISOString()}. Resuming from year ${startYear}.`);
+        } else {
+          this.logger.log('No last_processed_date for RBI. Starting historical scrape from year 2017.');
+        }
       }
 
-      const yearsToScrape = years.filter(y => parseInt(y) >= startYear);
+      const yearsToScrape = years.filter(y => {
+        const yr = parseInt(y, 10);
+        return yr >= startYear && yr <= endYear;
+      });
 
       for (const year of yearsToScrape) {
         this.logger.log(`Scraping year: ${year}...`);
@@ -117,16 +241,17 @@ export class ScraperService implements OnModuleInit {
         }
 
         const html = await page.content();
-        await this.parseAndInsertCirculars(html);
+        await this.parseAndInsertCirculars(html, undefined, range);
 
         await new Promise(r => setTimeout(r, 5000));
       }
     } finally {
       await browser.close();
+      this.isRbiScraping = false;
     }
   }
 
-  private async parseAndInsertCirculars(html: string, limit?: number) {
+  private async parseAndInsertCirculars(html: string, limit?: number, range?: { startDate: Date; endDate: Date }) {
     const state = await this.db.findOne('SELECT * FROM scraper_state WHERE authority_name = $1', ['RBI']);
     const lastProcessedDate = state?.last_processed_date ? new Date(state.last_processed_date) : null;
 
@@ -202,6 +327,10 @@ export class ScraperService implements OnModuleInit {
 
       if (isNaN(circularDate.getTime())) {
         this.logger.warn(`Could not parse date for circular: ${circular.title}`);
+        continue;
+      }
+
+      if (range && (circularDate < range.startDate || circularDate > range.endDate)) {
         continue;
       }
 
@@ -290,9 +419,19 @@ export class ScraperService implements OnModuleInit {
   }
 
   async scrapeNabardCirculars(targetYear?: number) {
-    const yearToScrape = targetYear || new Date().getFullYear();
+    let startYear = targetYear || 2024;
+    const endYear = targetYear || new Date().getFullYear();
+
+    if (!targetYear) {
+      const state = await this.db.findOne('SELECT * FROM scraper_state WHERE authority_name = $1', ['NABARD']);
+      const lastProcessedDate = state?.last_processed_date ? new Date(state.last_processed_date) : null;
+      if (lastProcessedDate) {
+        startYear = Math.max(2024, lastProcessedDate.getFullYear());
+      }
+    }
+
     const nabardUrl = 'https://www.nabard.org/circulars.aspx?cid=504&id=24';
-    this.logger.log(`[NABARD] Scraping circulars for year ${yearToScrape} from ${nabardUrl}...`);
+    this.logger.log(`[NABARD] Scraping circulars for years ${startYear} to ${endYear} from ${nabardUrl}...`);
 
     const backendRoot = process.cwd();
     const nabardDir = path.join(backendRoot, 'nabard_circular');
@@ -317,143 +456,159 @@ export class ScraperService implements OnModuleInit {
       aug: '08', sep: '09', sept: '09', oct: '10', nov: '11', dec: '12'
     };
 
-    try {
-      const response = await axios.get(nabardUrl, {
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-        },
-        timeout: 30000
-      });
+    const puppeteerModule = await import('puppeteer');
+    const puppeteerLib = puppeteerModule.default || puppeteerModule;
+    const executablePath = this.getBrowserExecutablePath();
+    const browser = await puppeteerLib.launch({
+      headless: true,
+      ...(executablePath ? { executablePath } : {}),
+      args: ['--no-sandbox', '--disable-setuid-sandbox'],
+    });
 
-      const $ = cheerio.load(response.data);
-      const rows = $('.circulars_row');
-      this.logger.log(`[NABARD] Found ${rows.length} date groups on circular page.`);
+    try {
+      const page = await browser.newPage();
+      await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36');
+      await page.goto(nabardUrl, { waitUntil: 'networkidle2', timeout: 60000 });
 
       let newestDate: Date | null = null;
 
-      for (let i = 0; i < rows.length; i++) {
-        const row = rows[i];
-        const rawDate = $(row).find('.circulars_date, [id*="lblPDate"]').text().trim();
-        const dateLine = rawDate.split('\n')[0].trim().replace(/\s+/g, ' ');
-
-        let circularDate: Date | null = null;
-        const dmyMatch = dateLine.match(/^(\d{1,2})[\s\-]+([a-zA-Z]+)[\s\-]+(\d{4})/);
-        if (dmyMatch) {
-          const d = dmyMatch[1].padStart(2, '0');
-          const m = monthMap[dmyMatch[2].toLowerCase()];
-          const y = dmyMatch[3];
-          if (m) circularDate = new Date(`${y}-${m}-${d}T00:00:00Z`);
-        } else {
-          const numMatch = dateLine.match(/^(\d{1,2})[.\-\/](\d{1,2})[.\-\/](\d{4})/);
-          if (numMatch) {
-            const d = numMatch[1].padStart(2, '0');
-            const m = numMatch[2].padStart(2, '0');
-            const y = numMatch[3];
-            circularDate = new Date(`${y}-${m}-${d}T00:00:00Z`);
+      for (let yr = startYear; yr <= endYear; yr++) {
+        this.logger.log(`[NABARD] Selecting year ${yr}...`);
+        const clicked = await page.evaluate((targetYr) => {
+          const links = Array.from(document.querySelectorAll('a[id*="lbYear"], a[href*="lbYear"]'));
+          const match = links.find(a => (a as HTMLElement).innerText.trim() === String(targetYr));
+          if (match) {
+            (match as HTMLElement).click();
+            return true;
           }
+          return false;
+        }, yr);
+
+        if (clicked) {
+          await page.waitForNavigation({ waitUntil: 'networkidle2', timeout: 30000 }).catch(() => {});
+          await new Promise(r => setTimeout(r, 2000));
         }
 
-        if (!circularDate || isNaN(circularDate.getTime())) continue;
+        const html = await page.content();
+        const $ = cheerio.load(html);
+        const rows = $('.circulars_row').toArray().reverse();
+        this.logger.log(`[NABARD] Year ${yr}: found ${rows.length} date groups.`);
 
-        // Strictly filter for target year
-        if (circularDate.getFullYear() !== yearToScrape) continue;
+        for (let i = 0; i < rows.length; i++) {
+          const row = rows[i];
+          const rawDate = $(row).find('.circulars_date, [id*="lblPDate"]').text().trim();
+          const dateLine = rawDate.split('\n')[0].trim().replace(/\s+/g, ' ');
 
-        const details = $(row).find('.circulars_details');
-        for (let j = 0; j < details.length; j++) {
-          const detail = details[j];
-          const linkEl = $(detail).find('.circulars_name a.pdfLink').first();
-          let title = linkEl.text().replace(/\s+/g, ' ').trim();
-          if (!title) {
-            title = $(detail).find('.circulars_name').text().replace(/\s+/g, ' ').trim();
-          }
-          if (title.length > 20 && title.slice(0, Math.floor(title.length / 2)).trim() === title.slice(Math.floor(title.length / 2)).trim()) {
-            title = title.slice(0, Math.floor(title.length / 2)).trim();
-          }
-
-          let href = linkEl.attr('href') || $(detail).find('a[href*=".pdf"]').first().attr('href') || '';
-          if (!href) continue;
-
-          const fullPdfUrl = href.startsWith('http') ? href : `https://www.nabard.org${href.startsWith('/') ? '' : '/'}${href}`;
-          const originalFileName = href.split('/').pop() || 'circular.pdf';
-
-          const cirMatch = originalFileName.match(/cir[_\s-]*([0-9]+)/i);
-          const referenceNo = cirMatch ? `NABARD Cir No. ${cirMatch[1]}` : null;
-
-          const dbTitle = title.length > 490 ? title.substring(0, 487) + '...' : title;
-
-          const exists = await this.db.findOne(
-            `SELECT id FROM circular WHERE authority_id = $1 AND (title = $2 OR (reference_no IS NOT NULL AND reference_no = $3))`,
-            [authority.id, dbTitle, referenceNo]
-          );
-
-          if (exists) continue;
-
-          // Download PDF
-          let pdfBuffer: Buffer | null = null;
-          try {
-            const pdfRes = await axios.get(fullPdfUrl, {
-              responseType: 'arraybuffer',
-              headers: {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-              },
-              timeout: 30000
-            });
-            pdfBuffer = Buffer.from(pdfRes.data);
-          } catch (e: any) {
-            this.logger.warn(`[NABARD] Failed to fetch PDF for ${title}: ${e.message}`);
-          }
-
-          const dateStr = circularDate.toISOString().split('T')[0];
-          const yearStr = circularDate.getFullYear().toString();
-          const monthStr = (circularDate.getMonth() + 1).toString().padStart(2, '0');
-          const sanitize = (s: string) => s.replace(/[^a-zA-Z0-9_\-\.]/g, '_').replace(/_+/g, '_');
-          const shortTitle = sanitize(title.substring(0, 60));
-          const descriptiveName = `${dateStr}_${referenceNo ? sanitize(referenceNo) + '_' : ''}${shortTitle}.pdf`;
-
-          const targetUploadsMonthDir = path.join(uploadsNabardDir, yearStr, monthStr);
-          const targetRootMonthDir = path.join(nabardDir, yearStr, monthStr);
-
-          if (!fs.existsSync(targetUploadsMonthDir)) fs.mkdirSync(targetUploadsMonthDir, { recursive: true });
-          if (!fs.existsSync(targetRootMonthDir)) fs.mkdirSync(targetRootMonthDir, { recursive: true });
-
-          if (pdfBuffer) {
-            try {
-              fs.writeFileSync(path.join(targetRootMonthDir, descriptiveName), pdfBuffer);
-              fs.writeFileSync(path.join(targetUploadsMonthDir, descriptiveName), pdfBuffer);
-            } catch (err: any) {
-              this.logger.warn(`[NABARD] Error saving local copy to nabard_circular: ${err.message}`);
-            }
-
-            const relativePdfUrl = `/uploads/nabard_circular/${yearStr}/${monthStr}/${descriptiveName}`;
-
-            try {
-              const circResult = await this.circularsService.create({
-                authority_id: authority.id,
-                reference_no: referenceNo || undefined,
-                title: dbTitle,
-                published_date: dateStr,
-                description: title,
-                portal_website: fullPdfUrl,
-                pdf_url: relativePdfUrl,
-                is_withdrawn: false,
-                is_applicable: true,
-                is_active: true,
-              }, { emitProcessing: false });
-
-              await this.db.query(
-                `INSERT INTO circular_file (circular_id, file_name, file_url, mime_type)
-                 VALUES ($1, $2, $3, $4)`,
-                [circResult.id, descriptiveName, relativePdfUrl, 'application/pdf']
-              );
-
-              this.logger.log(`[NABARD] Successfully processed circular: ${title}`);
-            } catch (err: any) {
-              this.logger.error(`[NABARD] Failed to insert circular ${title}: ${err.message}`);
+          let circularDate: Date | null = null;
+          const dmyMatch = dateLine.match(/^(\d{1,2})[\s\-]+([a-zA-Z]+)[\s\-]+(\d{4})/);
+          if (dmyMatch) {
+            const d = dmyMatch[1].padStart(2, '0');
+            const m = monthMap[dmyMatch[2].toLowerCase()];
+            const y = dmyMatch[3];
+            if (m) circularDate = new Date(`${y}-${m}-${d}T00:00:00Z`);
+          } else {
+            const numMatch = dateLine.match(/^(\d{1,2})[.\-\/](\d{1,2})[.\-\/](\d{4})/);
+            if (numMatch) {
+              const d = numMatch[1].padStart(2, '0');
+              const m = numMatch[2].padStart(2, '0');
+              const y = numMatch[3];
+              circularDate = new Date(`${y}-${m}-${d}T00:00:00Z`);
             }
           }
 
-          if (!newestDate || circularDate > newestDate) {
-            newestDate = circularDate;
+          if (!circularDate || isNaN(circularDate.getTime())) continue;
+          if (circularDate.getFullYear() !== yr) continue;
+
+          const details = $(row).find('.circulars_details');
+          for (let j = 0; j < details.length; j++) {
+            const detail = details[j];
+            const linkEl = $(detail).find('.circulars_name a.pdfLink').first();
+            let title = linkEl.text().replace(/\s+/g, ' ').trim();
+            if (!title) {
+              title = $(detail).find('.circulars_name').text().replace(/\s+/g, ' ').trim();
+            }
+            if (title.length > 20 && title.slice(0, Math.floor(title.length / 2)).trim() === title.slice(Math.floor(title.length / 2)).trim()) {
+              title = title.slice(0, Math.floor(title.length / 2)).trim();
+            }
+
+            const href = linkEl.attr('href') || $(detail).find('a[href*=".pdf"]').first().attr('href') || '';
+            if (!href) continue;
+
+            const fullPdfUrl = href.startsWith('http') ? href : `https://www.nabard.org${href.startsWith('/') ? '' : '/'}${href}`;
+            const originalFileName = href.split('/').pop() || 'circular.pdf';
+
+            const cirMatch = originalFileName.match(/cir[_\s-]*([0-9]+)/i);
+            const referenceNo = cirMatch ? `NABARD Cir No. ${cirMatch[1]}` : null;
+            const dbTitle = title.length > 490 ? title.substring(0, 487) + '...' : title;
+
+            const exists = await this.db.findOne(
+              `SELECT id FROM circular WHERE authority_id = $1 AND (title = $2 OR (reference_no IS NOT NULL AND reference_no = $3))`,
+              [authority.id, dbTitle, referenceNo]
+            );
+            if (exists) continue;
+
+            let pdfBuffer: Buffer | null = null;
+            try {
+              const pdfRes = await axios.get(fullPdfUrl, {
+                responseType: 'arraybuffer',
+                headers: {
+                  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+                },
+                timeout: 30000
+              });
+              pdfBuffer = Buffer.from(pdfRes.data);
+            } catch (e: any) {
+              this.logger.warn(`[NABARD] Failed to fetch PDF for ${title}: ${e.message}`);
+            }
+
+            const dateStr = circularDate.toISOString().split('T')[0];
+            const yearStr = circularDate.getFullYear().toString();
+            const monthStr = (circularDate.getMonth() + 1).toString().padStart(2, '0');
+            const sanitize = (s: string) => s.replace(/[^a-zA-Z0-9_\-\.]/g, '_').replace(/_+/g, '_');
+            const shortTitle = sanitize(title.substring(0, 60));
+            const descriptiveName = `${dateStr}_${referenceNo ? sanitize(referenceNo) + '_' : ''}${shortTitle}.pdf`;
+
+            const targetUploadsMonthDir = path.join(uploadsNabardDir, yearStr, monthStr);
+            const targetRootMonthDir = path.join(nabardDir, yearStr, monthStr);
+            if (!fs.existsSync(targetUploadsMonthDir)) fs.mkdirSync(targetUploadsMonthDir, { recursive: true });
+            if (!fs.existsSync(targetRootMonthDir)) fs.mkdirSync(targetRootMonthDir, { recursive: true });
+
+            if (pdfBuffer) {
+              try {
+                fs.writeFileSync(path.join(targetRootMonthDir, descriptiveName), pdfBuffer);
+                fs.writeFileSync(path.join(targetUploadsMonthDir, descriptiveName), pdfBuffer);
+              } catch (err: any) {
+                this.logger.warn(`[NABARD] Error saving local copy to nabard_circular: ${err.message}`);
+              }
+
+              try {
+                await this.circularsService.createWithFiles({
+                  authority_id: authority.id,
+                  reference_no: referenceNo || undefined,
+                  title: dbTitle,
+                  published_date: dateStr,
+                  description: title,
+                  portal_website: fullPdfUrl,
+                  is_withdrawn: false,
+                  is_applicable: true,
+                  is_active: true,
+                }, [
+                  {
+                    buffer: pdfBuffer,
+                    filename: descriptiveName,
+                    mimetype: 'application/pdf'
+                  }
+                ]);
+
+                this.logger.log(`[NABARD] Successfully processed & queued circular: ${title}`);
+              } catch (err: any) {
+                this.logger.error(`[NABARD] Failed to insert circular ${title}: ${err.message}`);
+              }
+            }
+
+            if (!newestDate || circularDate > newestDate) {
+              newestDate = circularDate;
+            }
           }
         }
       }
@@ -468,6 +623,8 @@ export class ScraperService implements OnModuleInit {
       }
     } catch (err: any) {
       this.logger.error(`[NABARD] Error scraping NABARD circulars: ${err.message}`);
+    } finally {
+      await browser.close();
     }
   }
 }
