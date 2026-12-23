@@ -300,8 +300,41 @@ export class CircularsService {
     values.push(limit, offset);
     const result = await this.db.query(query, values);
 
+    // Attach resolved root original_circular_id in a single query to avoid N+1 /amendment-chain requests
+    let data = result.rows;
+    if (data.length > 0) {
+      const amendResult = await this.db.query(
+        `SELECT amendment_circular_id, original_circular_id FROM circular_amendment`
+      );
+      const parentByChild = new Map<number, number>();
+      for (const row of amendResult.rows) {
+        const childId = Number(row.amendment_circular_id);
+        const parentId = Number(row.original_circular_id);
+        if (!parentByChild.has(childId) && childId !== parentId) {
+          parentByChild.set(childId, parentId);
+        }
+      }
+
+      const resolveRootId = (id: number): number | null => {
+        let current = id;
+        const visited = new Set<number>([current]);
+        while (parentByChild.has(current)) {
+          const next = parentByChild.get(current)!;
+          if (visited.has(next)) break;
+          visited.add(next);
+          current = next;
+        }
+        return current !== id ? current : null;
+      };
+
+      data = data.map((row: any) => ({
+        ...row,
+        original_circular_id: resolveRootId(Number(row.id)),
+      }));
+    }
+
     return {
-      data: result.rows,
+      data,
       total,
       page,
       limit
