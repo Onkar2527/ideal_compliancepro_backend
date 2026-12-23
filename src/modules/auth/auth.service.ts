@@ -18,6 +18,11 @@ export class AuthService {
     { code: string; expires: number }
   >();
 
+  private readonly auditProApiUrl =
+    process.env.AUDITPRO_API_URL || 'http://localhost:3581';
+  private readonly internalSsoKey =
+    process.env.INTERNAL_SSO_KEY || 'assurepro-local-sso-key';
+
   private readonly rsaKeyId: string;
   private readonly rsaPublicKeyPem: string;
   private readonly rsaPrivateKey: crypto.KeyObject;
@@ -388,6 +393,95 @@ export class AuthService {
     const domain = parts[1];
     if (name.length <= 2) return `**@${domain}`;
     return `${name.substring(0, 2)}***${name.substring(name.length - 2)}@${domain}`;
+  }
+
+  async internalValidateUser(username: string, pass: string, internalKey?: string) {
+    if (internalKey && internalKey !== this.internalSsoKey) {
+      throw new UnauthorizedException('Invalid internal SSO key');
+    }
+    if (!username || !pass) {
+      return { valid: false };
+    }
+    try {
+      const user = await this.validateUser(username, pass);
+      return {
+        valid: true,
+        user: {
+          id: user.id,
+          username: user.username,
+          full_name: user.full_name,
+          role: user.role,
+          branch_id: user.branch_id,
+          email: user.email,
+        },
+      };
+    } catch {
+      return { valid: false };
+    }
+  }
+
+  async checkUserExists(username: string, internalKey?: string) {
+    if (internalKey && internalKey !== this.internalSsoKey) {
+      throw new UnauthorizedException('Invalid internal SSO key');
+    }
+    if (!username) {
+      return { exists: false, is_active: false };
+    }
+    const user = await this.usersService.findByUsername(username);
+    if (!user) {
+      return { exists: false, is_active: false };
+    }
+    return {
+      exists: true,
+      is_active: true,
+      id: user.id,
+      username: user.username,
+      full_name: user.full_name,
+      role: user.role,
+      branch_id: user.branch_id,
+    };
+  }
+
+  async ssoLogin(code: string, ipAddress?: string) {
+    if (!code) {
+      throw new BadRequestException('SSO code is required');
+    }
+
+    let verifyData: any;
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 5000);
+      const res = await fetch(`${this.auditProApiUrl}/auth/sso-verify`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-internal-key': this.internalSsoKey,
+        },
+        body: JSON.stringify({ code }),
+        signal: controller.signal,
+      });
+      clearTimeout(timeout);
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}));
+        throw new UnauthorizedException(errBody?.message || 'SSO verification failed');
+      }
+      verifyData = await res.json();
+    } catch (err) {
+      if (err instanceof UnauthorizedException) throw err;
+      throw new UnauthorizedException('Unable to verify SSO session with AssurePro');
+    }
+
+    const username = verifyData?.username;
+    if (!verifyData?.valid || !username) {
+      throw new UnauthorizedException('Invalid SSO verification response');
+    }
+
+    const user = await this.usersService.findByUsername(username);
+    if (!user) {
+      throw new UnauthorizedException(`User '${username}' not found or inactive in CompliancePro`);
+    }
+
+    return this.generateLoginResponse(user, ipAddress);
   }
 
   private async generateLoginResponse(user: any, ipAddress?: string) {

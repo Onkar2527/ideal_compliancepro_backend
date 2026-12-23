@@ -1,4 +1,4 @@
-import { Controller, Get, Post, Body, HttpCode, HttpStatus, Req } from '@nestjs/common';
+import { Controller, Get, Post, Body, Query, HttpCode, HttpStatus, Req } from '@nestjs/common';
 import { AuthService } from './auth.service';
 import { Public } from '../../core/auth/public.decorator';
 
@@ -54,6 +54,29 @@ export class AuthController {
   @Public()
   async resetPasswordByLastPassword(@Body() body: any) {
     return this.authService.resetPasswordByLastPassword(body.username, body.lastPassword, body.newPassword);
+  }
+
+  @Post('internal-validate')
+  @HttpCode(HttpStatus.OK)
+  @Public()
+  async internalValidate(@Body() body: any, @Req() req: any) {
+    const internalKey = req.headers?.['x-internal-key'];
+    return this.authService.internalValidateUser(body?.username, body?.password, internalKey);
+  }
+
+  @Get('check-user')
+  @Public()
+  async checkUser(@Query('username') username: string, @Req() req: any) {
+    const internalKey = req.headers?.['x-internal-key'];
+    return this.authService.checkUserExists(username, internalKey);
+  }
+
+  @Post('sso-login')
+  @HttpCode(HttpStatus.OK)
+  @Public()
+  async ssoLogin(@Body() body: any, @Req() req: any) {
+    const ipAddress = req.ip || req.headers['x-forwarded-for'] || req.socket?.remoteAddress || '';
+    return this.authService.ssoLogin(body?.code, ipAddress);
   }
 
   @Post('logout')
