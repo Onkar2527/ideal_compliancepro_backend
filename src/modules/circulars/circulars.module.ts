@@ -3,6 +3,7 @@ import { BullModule } from '@nestjs/bullmq';
 import { CircularsService } from './circulars.service';
 import { CircularsController } from './circulars.controller';
 import { CircularsProcessor } from './circulars.processor';
+import { PendingCircularsPollerService } from './pending-circulars.poller';
 
 @Module({
   imports: [
@@ -12,7 +13,7 @@ import { CircularsProcessor } from './circulars.processor';
     }),
   ],
   controllers: [CircularsController],
-  providers: [CircularsService, CircularsProcessor],
+  providers: [CircularsService, CircularsProcessor, PendingCircularsPollerService],
   exports: [CircularsService],
 })
 export class CircularsModule {}

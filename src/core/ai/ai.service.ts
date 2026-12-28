@@ -3,6 +3,7 @@ import { EventEmitter2 } from '@nestjs/event-emitter';
 import { ConfigService } from '@nestjs/config';
 import { DatabaseService } from '../database/database.service';
 import { PdfService } from '../pdf/pdf.service';
+import { AiUsageService } from './ai-usage.service';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -43,6 +44,7 @@ export class AiService {
     private readonly db: DatabaseService,
     private readonly eventEmitter: EventEmitter2,
     private readonly pdfService: PdfService,
+    private readonly aiUsageService: AiUsageService,
   ) {
     this.ollamaUrl = this.configService.get('OLLAMA_URL', 'http://localhost:11434');
     this.embedModelName = this.configService.get('OLLAMA_EMBED_MODEL', 'nomic-embed-text');
@@ -89,6 +91,26 @@ export class AiService {
   // ─── Task Extraction ────────────────────────────────────────────────────────
 
   async extractTasksFromText(text: string, circularId?: number): Promise<ExtractedData> {
+    const alnumLen = String(text || '').replace(/[^a-zA-Z0-9\u0900-\u097F]/g, '').length;
+    if (alnumLen < 100) {
+      this.logger.warn(
+        `[AiService] Skipping task extraction for circular #${circularId || 'N/A'} — only ${alnumLen} readable char(s) extracted (likely scanned/empty PDF).`,
+      );
+      return {
+        reference_no: null,
+        title: null,
+        category: null,
+        published_date: null,
+        priority: 'Medium',
+        circular_type: null,
+        description: '',
+        is_penalty_applicable: false,
+        penalty_amount: null,
+        penalty_description: null,
+        tasks: [],
+      };
+    }
+
     let categoryEnumStr = "'All Regulated Entities', 'Commercial Banks', 'Small Finance Banks', 'Payments Banks', 'Urban Co-operative Banks', 'Rural Co-operative Banks', 'Regional Rural Banks', 'Non-Banking Financial Companies (NBFCs)', 'Housing Finance Companies (HFCs)', 'All-India Financial Institutions (AIFIs)', 'Authorized Dealers (AD Category-I Banks)', 'Credit Information Companies (CICs)'";
     try {
       const dbCats = await this.db.query(`SELECT name FROM circular_category WHERE is_active = true ORDER BY id ASC;`);
@@ -270,6 +292,14 @@ No explanation, no markdown code fence, no extra text. Only the JSON object.`,
       console.log('--- RAW CONTENT END ---\n\n');
 
       console.log('[AI STAGE 5] Extracting JSON from content...');
+      void this.aiUsageService.recordUsage({
+        circularId: circularId || null,
+        provider: this.provider,
+        modelName: this.modelName,
+        operation: 'extract_tasks',
+        inputChars: (text?.length || 0) + 1200,
+        outputChars: (fullThinking?.length || 0) + (fullContent?.length || 0),
+      });
       let jsonToParse = fullContent.trim();
 
       // Strip markdown code blocks if model added them
@@ -407,6 +437,17 @@ No explanation, no markdown. Only the JSON object.`,
 
       const data = await response.json();
       const raw = (data.choices?.[0]?.message?.content || '').trim();
+      void this.aiUsageService.recordUsage({
+        circularId: null,
+        provider: this.provider,
+        modelName: this.modelName,
+        operation: 'detect_amendment',
+        promptTokens: data.usage?.prompt_tokens,
+        completionTokens: data.usage?.completion_tokens,
+        totalTokens: data.usage?.total_tokens,
+        inputChars: Math.min(text?.length || 0, 4000),
+        outputChars: raw.length,
+      });
 
       // Extract JSON from response
       const firstBrace = raw.indexOf('{');
@@ -631,6 +672,15 @@ Instructions:
 
     const data = await response.json();
     const raw = (data.choices?.[0]?.message?.content || '') as string;
+    void this.aiUsageService.recordUsage({
+      provider: this.provider,
+      modelName: this.modelName,
+      operation: 'circular_chat',
+      promptTokens: data.usage?.prompt_tokens,
+      completionTokens: data.usage?.completion_tokens,
+      totalTokens: data.usage?.total_tokens,
+      outputChars: raw.length,
+    });
 
     // Extract <think>...</think> as separate thoughts, clean the answer
     const thinkMatch = raw.match(/<think>([\s\S]*?)<\/think>/i);
@@ -892,6 +942,15 @@ INSTRUCTIONS:
 
     const data = await response.json();
     const raw = (data.choices?.[0]?.message?.content || '') as string;
+    void this.aiUsageService.recordUsage({
+      provider: this.provider,
+      modelName: this.modelName,
+      operation: 'compare_circulars',
+      promptTokens: data.usage?.prompt_tokens,
+      completionTokens: data.usage?.completion_tokens,
+      totalTokens: data.usage?.total_tokens,
+      outputChars: raw.length,
+    });
 
     const thinkMatch = raw.match(/<think>([\s\S]*?)<\/think>/i);
     const thoughts = thinkMatch ? thinkMatch[1].trim() : '';
@@ -989,6 +1048,16 @@ No markdown, no explanation. Only the JSON object.`,
 
       const data = await response.json();
       const raw = (data.choices?.[0]?.message?.content || '').trim();
+      void this.aiUsageService.recordUsage({
+        circularId: null,
+        provider: this.provider,
+        modelName: this.modelName,
+        operation: 'chat_task_extraction',
+        promptTokens: data.usage?.prompt_tokens,
+        completionTokens: data.usage?.completion_tokens,
+        totalTokens: data.usage?.total_tokens,
+        outputChars: raw.length,
+      });
       const parsed = JSON.parse(raw);
       return Array.isArray(parsed.tasks) ? parsed.tasks : [];
     } catch (err) {
