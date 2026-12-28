@@ -130,7 +130,7 @@ export class CircularsProcessor extends WorkerHost {
 
         // Generate tasks automatically through AI
         for (const task of tasks) {
-          if (await this.saveTask(data.circularId, task.description)) savedCount++;
+          if (await this.saveTask(data.circularId, task, extractedData.priority)) savedCount++;
         }
       } catch (err: any) {
         this.logger.error(`[CircularsProcessor] Error processing file ${fileName}`, err);
@@ -353,7 +353,7 @@ export class CircularsProcessor extends WorkerHost {
       // Generate tasks automatically through AI
       let savedCount = 0;
       for (const task of tasks) {
-        if (await this.saveTask(circular.id, task.description)) savedCount++;
+        if (await this.saveTask(circular.id, task, extractedData.priority)) savedCount++;
       }
 
       await this.logProgress(circular.id, 'COMPLETED', `Finished circular processing: AI metadata updated and ${savedCount} tasks generated successfully`);
@@ -391,9 +391,29 @@ export class CircularsProcessor extends WorkerHost {
     return Buffer.concat(chunks);
   }
 
-  private async saveTask(circularId: number, rawDescription: string | undefined): Promise<boolean> {
-    const description = rawDescription?.trim();
+  private async resolveTaskHeaderId(task: { header_id?: number | null; header_name?: string | null }): Promise<number | null> {
+    if (task.header_id !== undefined && task.header_id !== null && !isNaN(Number(task.header_id))) {
+      const check = await this.db.query(`SELECT id FROM task_header WHERE id = $1 LIMIT 1`, [Number(task.header_id)]);
+      if (check.rows.length > 0) return Number(check.rows[0].id);
+    }
+    const headerName = task.header_name?.trim();
+    if (headerName) {
+      const byName = await this.db.query(`SELECT id FROM task_header WHERE LOWER(name) = LOWER($1) LIMIT 1`, [headerName]);
+      if (byName.rows.length > 0) return Number(byName.rows[0].id);
+    }
+    return null;
+  }
+
+  private async saveTask(
+    circularId: number,
+    task: { description?: string; header_id?: number | null; header_name?: string | null; priority?: string | null },
+    fallbackPriority?: string | null,
+  ): Promise<boolean> {
+    const description = task?.description?.trim();
     if (!description) return false;
+
+    const headerId = await this.resolveTaskHeaderId(task);
+    const priority = task?.priority?.trim() || fallbackPriority?.trim() || 'Medium';
 
     try {
       if (process.env.ENABLE_OLLAMA === 'true') {
@@ -401,9 +421,9 @@ export class CircularsProcessor extends WorkerHost {
           const embedding = await this.aiService.generateEmbedding(description);
           const embeddingString = `[${embedding.join(',')}]`;
           await this.db.query(
-            `INSERT INTO compliance_task (circular_id, description, status, embedding)
-             VALUES ($1, $2, 'PENDING', $3)`,
-            [circularId, description, embeddingString],
+            `INSERT INTO compliance_task (circular_id, description, header_id, priority, status, embedding)
+             VALUES ($1, $2, $3, $4, 'PENDING', $5)`,
+            [circularId, description, headerId, priority, embeddingString],
           );
           return true;
         } catch (embErr) {
@@ -412,9 +432,9 @@ export class CircularsProcessor extends WorkerHost {
       }
 
       await this.db.query(
-        `INSERT INTO compliance_task (circular_id, description, status)
-         VALUES ($1, $2, 'PENDING')`,
-        [circularId, description],
+        `INSERT INTO compliance_task (circular_id, description, header_id, priority, status)
+         VALUES ($1, $2, $3, $4, 'PENDING')`,
+        [circularId, description, headerId, priority],
       );
       return true;
     } catch (saveErr: any) {

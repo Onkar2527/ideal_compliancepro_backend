@@ -35,6 +35,7 @@ export class EmailService {
     subject: string,
     text: string,
     html?: string,
+    cc?: string | string[],
   ): Promise<boolean> {
     const isExplicitlyDisabled = this.configService.get<string>('EMAIL_NOTIFICATIONS_ENABLED') === 'false';
     if (isExplicitlyDisabled) {
@@ -45,7 +46,7 @@ export class EmailService {
     const fromEmail = this.configService.get<string>('SMTP_FROM_EMAIL');
     const fromName = this.configService.get<string>('SMTP_FROM_NAME') || 'Compliance Pro Security';
 
-    const mailOptions = {
+    const mailOptions: nodemailer.SendMailOptions = {
       from: `"${fromName}" <${fromEmail}>`,
       to,
       subject,
@@ -53,9 +54,15 @@ export class EmailService {
       html: html || text,
     };
 
+    if (cc && ((Array.isArray(cc) && cc.length > 0) || (typeof cc === 'string' && cc.trim().length > 0))) {
+      mailOptions.cc = cc;
+    }
+
+    const ccLog = Array.isArray(mailOptions.cc) ? mailOptions.cc.join(', ') : mailOptions.cc;
+
     try {
       this.logger.log(
-        `[EmailService] Sending email to "${to}" via ${this.configService.get<string>('SMTP_HOST')} (Subject: "${subject}")...`,
+        `[EmailService] Sending email to "${to}"${ccLog ? ` (cc: "${ccLog}")` : ''} via ${this.configService.get<string>('SMTP_HOST')} (Subject: "${subject}")...`,
       );
       const info = await this.transporter.sendMail(mailOptions);
       this.logger.log(

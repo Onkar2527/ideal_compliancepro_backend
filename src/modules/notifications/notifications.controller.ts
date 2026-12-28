@@ -32,6 +32,26 @@ export class NotificationsController {
     });
   }
 
+  @Post('send-taskset-reminder')
+  async sendTaskSetReminder(@Body() body: any, @Req() req: any) {
+    const user = req.user;
+    const userId: string = user?.sub || user?.id || '';
+    return this.notificationsService.sendTaskSetReminderEmail({
+      circularTitle: body.circularTitle || '',
+      circularRef: body.circularRef || '',
+      taskSetId: Number(body.taskSetId) || 0,
+      taskSetName: body.taskSetName || 'Task Set',
+      targetType: body.targetType || 'all',
+      branchIds: Array.isArray(body.branchIds) ? body.branchIds.map(Number).filter(Boolean) : [],
+      branchNames: Array.isArray(body.branchNames) ? body.branchNames.map(String).filter(Boolean) : [],
+      customEmails: Array.isArray(body.customEmails) ? body.customEmails.map(String).filter(Boolean) : [],
+      subject: body.subject || '',
+      message: body.message || '',
+      pendingTasks: Array.isArray(body.pendingTasks) ? body.pendingTasks : [],
+      sentBy: userId
+    });
+  }
+
   @Put(':id/read')
   async markAsRead(@Param('id') id: string) {
     return this.notificationsService.markAsRead(parseInt(id, 10));

@@ -637,4 +637,304 @@ export class NotificationsService {
       this.logger.error('Failed to send custom notification', error);
     }
   }
+
+  async sendTaskSetReminderEmail(payload: {
+    circularTitle: string;
+    circularRef?: string;
+    taskSetId: number;
+    taskSetName: string;
+    targetType: 'all' | 'branch' | 'custom';
+    branchIds?: number[];
+    branchNames?: string[];
+    customEmails?: string[];
+    subject?: string;
+    message?: string;
+    pendingTasks: Array<{
+      description: string;
+      branch_id?: number | null;
+      branch_name?: string;
+      sub_dept_name?: string | null;
+      cycle_label?: string;
+      status_label?: string;
+    }>;
+    sentBy?: string;
+  }) {
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    const escapeHtml = (val: any) =>
+      String(val ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+
+    const buildReminderContent = (
+      deptLabel: string | null,
+      tasks: Array<{
+        description: string;
+        branch_name?: string;
+        cycle_label?: string;
+        status_label?: string;
+      }>,
+    ) => {
+      const count = tasks.length;
+      const baseSubject =
+        payload.subject && payload.subject.trim()
+          ? payload.subject.trim()
+          : `[Reminder] ${count} Pending Compliance ${count === 1 ? 'Point' : 'Points'} - ${payload.taskSetName}`;
+
+      // When sending per-department emails for "all", include department name & accurate task count in subject
+      const subject =
+        deptLabel && payload.targetType === 'all'
+          ? `[Reminder] ${deptLabel} - ${count} Pending ${count === 1 ? 'Point' : 'Points'} (${payload.taskSetName})`
+          : baseSubject;
+
+      const introNote =
+        (payload.message && payload.message.trim()) ||
+        (deptLabel
+          ? `This is a reminder for ${deptLabel} to complete the remaining pending compliance points for "${payload.taskSetName}".`
+          : `This is a reminder to complete the remaining pending compliance points for "${payload.taskSetName}".`);
+
+      const rowsHtml = tasks
+        .map(
+          (t, idx) => `
+          <tr>
+            <td style="border:1px solid #cbd5e1;padding:6px 8px;text-align:center;font-weight:600;">${idx + 1}</td>
+            <td style="border:1px solid #cbd5e1;padding:6px 8px;">${escapeHtml(t.description)}</td>
+            <td style="border:1px solid #cbd5e1;padding:6px 8px;text-align:center;">${escapeHtml(t.branch_name || deptLabel || '-')}</td>
+            <td style="border:1px solid #cbd5e1;padding:6px 8px;text-align:center;">${escapeHtml(t.cycle_label || '-')}</td>
+            <td style="border:1px solid #cbd5e1;padding:6px 8px;text-align:center;color:#b45309;font-weight:700;">${escapeHtml(t.status_label || 'Pending')}</td>
+          </tr>`,
+        )
+        .join('');
+
+      const html = `
+        <div style="font-family:Arial,Helvetica,sans-serif;color:#0f172a;max-width:760px;margin:0 auto;border:1px solid #cbd5e1;border-radius:8px;overflow:hidden;">
+          <div style="background:#09233d;color:#ffffff;padding:14px 20px;">
+            <div style="font-size:16px;font-weight:800;letter-spacing:0.5px;">COMPLIANCEPRO</div>
+            <div style="font-size:12px;color:#cbd5e1;margin-top:2px;">Pending Compliance Reminder${deptLabel ? ` &mdash; ${escapeHtml(deptLabel)}` : ''}</div>
+          </div>
+          <div style="padding:18px 20px;">
+            <p style="margin:0 0 12px;font-size:13px;line-height:1.5;">${escapeHtml(introNote)}</p>
+            <table style="width:100%;border-collapse:collapse;margin-bottom:14px;font-size:12px;">
+              <tr>
+                <td style="width:150px;background:#f8fafc;border:1px solid #cbd5e1;padding:6px 10px;font-weight:700;">Circular Reference</td>
+                <td style="border:1px solid #cbd5e1;padding:6px 10px;">${escapeHtml(payload.circularRef || '-')}</td>
+              </tr>
+              <tr>
+                <td style="background:#f8fafc;border:1px solid #cbd5e1;padding:6px 10px;font-weight:700;">Circular Name</td>
+                <td style="border:1px solid #cbd5e1;padding:6px 10px;">${escapeHtml(payload.circularTitle || '-')}</td>
+              </tr>
+              <tr>
+                <td style="background:#f8fafc;border:1px solid #cbd5e1;padding:6px 10px;font-weight:700;">Task Set</td>
+                <td style="border:1px solid #cbd5e1;padding:6px 10px;font-weight:600;">${escapeHtml(payload.taskSetName)}</td>
+              </tr>
+              ${
+                deptLabel
+                  ? `<tr>
+                      <td style="background:#f8fafc;border:1px solid #cbd5e1;padding:6px 10px;font-weight:700;">Department / Branch</td>
+                      <td style="border:1px solid #cbd5e1;padding:6px 10px;font-weight:600;">${escapeHtml(deptLabel)}</td>
+                    </tr>`
+                  : ''
+              }
+              <tr>
+                <td style="background:#f8fafc;border:1px solid #cbd5e1;padding:6px 10px;font-weight:700;">Pending Points</td>
+                <td style="border:1px solid #cbd5e1;padding:6px 10px;color:#b45309;font-weight:700;">${count}</td>
+              </tr>
+            </table>
+            <table style="width:100%;border-collapse:collapse;font-size:12px;">
+              <thead>
+                <tr style="background:#f1f5f9;color:#09233d;">
+                  <th style="border:1px solid #cbd5e1;padding:7px 8px;width:44px;text-align:center;">#</th>
+                  <th style="border:1px solid #cbd5e1;padding:7px 8px;text-align:left;">Pending Task Description</th>
+                  <th style="border:1px solid #cbd5e1;padding:7px 8px;width:120px;text-align:center;">Branch / Dept</th>
+                  <th style="border:1px solid #cbd5e1;padding:7px 8px;width:130px;text-align:center;">Cycle</th>
+                  <th style="border:1px solid #cbd5e1;padding:7px 8px;width:85px;text-align:center;">Status</th>
+                </tr>
+              </thead>
+              <tbody>${rowsHtml}</tbody>
+            </table>
+            <p style="margin:16px 0 0;font-size:11px;color:#64748b;">
+              This reminder was sent from CompliancePro. Please log in to update your compliance status and submit supporting evidence.
+            </p>
+          </div>
+        </div>
+      `;
+
+      const plainText = [
+        introNote,
+        '',
+        `Circular: ${payload.circularRef || '-'} - ${payload.circularTitle || '-'}`,
+        `Task Set: ${payload.taskSetName}`,
+        deptLabel ? `Department: ${deptLabel}` : '',
+        `Pending Points: ${count}`,
+        '',
+        ...tasks.map(
+          (t, idx) =>
+            `${idx + 1}. ${t.description} (${t.branch_name || deptLabel || '-'} | ${t.cycle_label || '-'} | ${t.status_label || 'Pending'})`,
+        ),
+      ]
+        .filter((line) => line !== undefined)
+        .join('\n');
+
+      return { subject, html, plainText };
+    };
+
+    const ccEmails = Array.from(
+      new Set(
+        (payload.customEmails || [])
+          .map((raw) => String(raw || '').trim().toLowerCase())
+          .filter((em) => emailRegex.test(em)),
+      ),
+    );
+
+    let sentCount = 0;
+    let failedCount = 0;
+    const allRecipients: string[] = [];
+    const departmentSummary: string[] = [];
+
+    // CASE 1: Custom Email Only -> send all pending tasks directly to custom emails
+    if (payload.targetType === 'custom') {
+      if (ccEmails.length === 0) {
+        return {
+          sentCount: 0,
+          failedCount: 0,
+          recipients: [],
+          message: 'Please enter at least one valid email address.',
+        };
+      }
+      const { subject, html, plainText } = buildReminderContent(null, payload.pendingTasks);
+      try {
+        await this.emailService.sendMail(ccEmails.join(', '), subject, plainText, html);
+        sentCount += ccEmails.length;
+        allRecipients.push(...ccEmails);
+      } catch (err) {
+        failedCount += ccEmails.length;
+        this.logger.error(`[TaskSetReminder] Failed to send custom reminder email`, err);
+      }
+      return {
+        sentCount,
+        failedCount,
+        recipients: allRecipients,
+        message:
+          failedCount === 0
+            ? `Reminder email sent to ${allRecipients.join(', ')}.`
+            : `Failed to send reminder email to ${failedCount} recipient(s).`,
+      };
+    }
+
+    // CASE 2: "all" or "branch" -> group pending tasks BY EXACT branch_id (fallback to branch_name)
+    const tasksByDept = new Map<string, { branchId: number | null; deptName: string; tasks: typeof payload.pendingTasks }>();
+    for (const t of payload.pendingTasks) {
+      const bId = t.branch_id ? Number(t.branch_id) : null;
+      const bName = String(t.branch_name || 'Unassigned').trim();
+      const groupKey = bId ? `id_${bId}` : `name_${bName.toLowerCase()}`;
+      const existing = tasksByDept.get(groupKey) || { branchId: bId, deptName: bName, tasks: [] };
+      existing.tasks.push(t);
+      tasksByDept.set(groupKey, existing);
+    }
+
+    // If branch target specified, filter map to only selected branchIds or branchNames
+    if (payload.targetType === 'branch') {
+      const allowedIds = new Set((payload.branchIds || []).map(Number).filter(Boolean));
+      const allowedNames = new Set((payload.branchNames || []).map((n) => n.trim().toLowerCase()).filter(Boolean));
+      for (const [key, grp] of Array.from(tasksByDept.entries())) {
+        const matchId = grp.branchId && allowedIds.has(grp.branchId);
+        const matchName = allowedNames.has(grp.deptName.toLowerCase());
+        if (!matchId && !matchName) {
+          tasksByDept.delete(key);
+        }
+      }
+    }
+
+    for (const { branchId, deptName, tasks: deptTasks } of tasksByDept.values()) {
+      if (deptTasks.length === 0) continue;
+
+      // Resolve exact branch_dept ID (prefer numeric branchId sent from frontend)
+      let deptBranchIds: number[] = [];
+      if (branchId) {
+        deptBranchIds = [branchId];
+      } else {
+        const bRes = await this.db.query(
+          `SELECT id FROM branch_dept WHERE LOWER(TRIM(name)) = LOWER(TRIM($1))`,
+          [deptName],
+        );
+        deptBranchIds = bRes.rows.map((r: any) => Number(r.id)).filter(Boolean);
+      }
+
+      // Lookup active users belonging strictly to this department
+      const toSet = new Set<string>();
+      if (deptBranchIds.length > 0) {
+        const uRes = await this.db.query(
+          `SELECT DISTINCT email FROM users
+           WHERE branch_id = ANY($1::int[])
+             AND email IS NOT NULL
+             AND TRIM(email) <> ''
+             AND is_active = true`,
+          [deptBranchIds],
+        );
+        uRes.rows.forEach((r: any) => {
+          const em = String(r.email || '').trim().toLowerCase();
+          if (emailRegex.test(em)) toSet.add(em);
+        });
+      }
+
+      const toList = Array.from(toSet);
+      const ccForDept = ccEmails.filter((em) => !toSet.has(em));
+
+      if (toList.length === 0 && ccEmails.length === 0) {
+        departmentSummary.push(`${deptName}: no user email found`);
+        continue;
+      }
+
+      const finalTo = toList.length > 0 ? toList.join(', ') : ccEmails.join(', ');
+      const finalCcList = toList.length > 0 && ccForDept.length > 0 ? ccForDept : [];
+
+      const { subject, html, plainText } = buildReminderContent(deptName, deptTasks);
+
+      this.logger.log(
+        `[TaskSetReminder] Sending branchId=${deptBranchIds.join(',')} dept="${deptName}" tasks=${deptTasks.length} to="${finalTo}" cc=${JSON.stringify(finalCcList)}`,
+      );
+
+      try {
+        await this.emailService.sendMail(
+          finalTo,
+          subject,
+          plainText,
+          html,
+          finalCcList.length > 0 ? finalCcList : undefined,
+        );
+        sentCount += 1;
+        allRecipients.push(`${deptName} -> ${finalTo}${finalCcList.length > 0 ? ` (CC: ${finalCcList.join(', ')})` : ''}`);
+        departmentSummary.push(`${deptName} (${deptTasks.length} ${deptTasks.length === 1 ? 'task' : 'tasks'})`);
+      } catch (err) {
+        failedCount += 1;
+        this.logger.error(`[TaskSetReminder] Failed to send email for dept "${deptName}"`, err);
+      }
+
+      // Create in-app notification scoped ONLY to this department with its own pending count
+      if (deptBranchIds.length > 0) {
+        await this.ensureCreatedByColumn();
+        const notifTitle = `Reminder: ${deptTasks.length} Pending Point${deptTasks.length === 1 ? '' : 's'}`;
+        const notifMsg = `${payload.taskSetName} has ${deptTasks.length} remaining compliance point(s) for ${deptName}.`;
+        for (const bId of deptBranchIds) {
+          await this.db
+            .query(
+              `INSERT INTO notification (branch_id, title, message, created_by) VALUES ($1, $2, $3, $4)`,
+              [bId, notifTitle, notifMsg, payload.sentBy || null],
+            )
+            .catch(() => {});
+        }
+      }
+    }
+
+    return {
+      sentCount,
+      failedCount,
+      recipients: allRecipients,
+      message:
+        sentCount > 0
+          ? `Sent ${sentCount} department-specific email${sentCount === 1 ? '' : 's'}: ${departmentSummary.join(', ')}${ccEmails.length > 0 ? ` (CC: ${ccEmails.join(', ')})` : ''}.`
+          : 'No valid recipient email addresses found for the selected department(s).',
+    };
+  }
 }

@@ -8,6 +8,9 @@ import * as path from 'path';
 
 export interface ExtractedTask {
   description: string;
+  header_id?: number | null;
+  header_name?: string | null;
+  priority?: string | null;
 }
 
 export interface ExtractedData {
@@ -96,11 +99,23 @@ export class AiService {
       // Fallback to default
     }
 
+    let taskHeaderListStr = '[]';
+    try {
+      const dbHeaders = await this.db.query(`SELECT id, name FROM task_header ORDER BY id ASC;`);
+      if (dbHeaders.rows.length > 0) {
+        taskHeaderListStr = dbHeaders.rows.map(r => `${r.id}: "${r.name}"`).join(', ');
+      }
+    } catch (err) {
+      // Fallback: no headers loaded
+    }
+
     const messages = [
       {
         role: 'system',
         content: `You are a senior banking compliance analyst. Read the following regulatory circular and extract metadata and specific actionable compliance tasks.
 IMPORTANT: Extract any mandatory regulatory amendments, operational requirements, reporting deadlines, board/committee approvals, system changes, or compliance action items that a regulated bank/financial entity must perform.
+
+Available Task Headers (id: "name"): [${taskHeaderListStr}]
 
 Return ONLY a valid JSON object matching this exact schema:
 {
@@ -108,7 +123,7 @@ Return ONLY a valid JSON object matching this exact schema:
   "title": "string (The official subject/title of the circular, e.g. Master Direction - Know Your Customer (KYC) Direction, 2016. Do not put reference number here) or null",
   "category": "string (Must be one or more comma-separated values selected STRICTLY from this standardized banking entities list: ${categoryEnumStr}. If addressed to an official new entity type not in this list, return that official entity name)",
   "published_date": "string (The official publication date in YYYY-MM-DD format, e.g. 2026-06-24) or null",
-  "priority": "High, Medium, or General",
+  "priority": "High, Medium, or Low",
   "circular_type": null,
   "description": "A concise 1-2 sentence executive summary of the circular's objective",
   "is_penalty_applicable": boolean,
@@ -116,7 +131,10 @@ Return ONLY a valid JSON object matching this exact schema:
   "penalty_description": "string (or null)",
   "tasks": [
     {
-      "description": "Clear, actionable, self-contained compliance task or operational instruction for the bank/department."
+      "description": "Clear, actionable, self-contained compliance task or operational instruction for the bank/department.",
+      "header_id": number (The matching id from Available Task Headers above, or null if none fit),
+      "header_name": "string (The exact matching name from Available Task Headers above, or null)",
+      "priority": "Critical, High, Medium, or Low"
     }
   ]
 }
