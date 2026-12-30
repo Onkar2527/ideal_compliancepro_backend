@@ -182,7 +182,7 @@ No explanation, no markdown code fence, no extra text. Only the JSON object.`,
           messages,
           response_format: { type: 'json_object' },
           stream: true,
-          temperature: 0.1,
+          ...(this.provider === 'openai' ? {} : { temperature: 0.1 }),
         }),
       });
 
@@ -426,7 +426,7 @@ No explanation, no markdown. Only the JSON object.`,
           messages,
           response_format: { type: 'json_object' },
           stream: false,
-          temperature: 0,
+          ...(this.provider === 'openai' ? {} : { temperature: 0 }),
         }),
       });
 
@@ -513,7 +513,7 @@ No explanation, no markdown. Only the JSON object.`,
    * 3. Fetch circular metadata
    * 4. Ask Qwen3 with focused context → return clean answer
    */
-  async chatWithCircular(circularId: number, question: string): Promise<{ thoughts: string; response: string }> {
+  async chatWithCircular(circularId: number, question: string): Promise<{ thoughts: string; response: string; provider: string; model: string }> {
     // ── Step 1: Embed the question ──────────────────────────────────────────
     let questionEmbedding: number[];
     let useVectorSearch = true;
@@ -575,7 +575,7 @@ No explanation, no markdown. Only the JSON object.`,
 
     // ── Step 3: Fetch circular metadata ────────────────────────────────────
     const circularResult = await this.db.query(
-      `SELECT c.title, c.description, c.published_date, c.priority,
+      `SELECT c.title, c.description, c.published_date, c.priority, c.reference_no, c.pdf_url,
               a.name AS authority_name
        FROM circular c
        LEFT JOIN authority a ON c.authority_id = a.id
@@ -586,62 +586,93 @@ No explanation, no markdown. Only the JSON object.`,
     const circularInfo = circ
       ? [
           `Title: ${circ.title}`,
+          circ.reference_no ? `Reference No: ${circ.reference_no}` : '',
           `Authority: ${circ.authority_name ?? 'N/A'}`,
           `Date: ${circ.published_date}`,
+          circ.priority ? `Priority: ${circ.priority}` : '',
           circ.description ? `Summary: ${circ.description}` : '',
         ]
           .filter(Boolean)
           .join('\n')
       : '';
 
+    // ── Step 3b: Always extract PDF text (not only when tasks are empty) ───
     let pdfText = '';
-    if (contextTasks.length === 0) {
-      try {
-        const fileResult = await this.db.query('SELECT file_url FROM circular_file WHERE circular_id = $1 LIMIT 1', [circularId]);
-        if (fileResult.rows.length > 0) {
-          const fileUrl = fileResult.rows[0].file_url;
-          let cleanPath = fileUrl;
-          if (fileUrl.startsWith('http')) {
-            cleanPath = new URL(fileUrl).pathname;
-          }
-          cleanPath = cleanPath.replace(/^\/+/, '');
-          const absolutePath = path.join(process.cwd(), cleanPath);
-          
-          if (fs.existsSync(absolutePath)) {
-            const buffer = fs.readFileSync(absolutePath);
-            pdfText = await this.pdfService.extractText(buffer);
-            if (pdfText.length > 25000) {
-              pdfText = pdfText.substring(0, 25000) + '\\n... [TRUNCATED]';
-            }
+    try {
+      let fileUrl: string | null = null;
+      const fileResult = await this.db.query(
+        'SELECT file_url FROM circular_file WHERE circular_id = $1 ORDER BY id ASC LIMIT 1',
+        [circularId],
+      );
+      if (fileResult.rows.length > 0 && fileResult.rows[0].file_url) {
+        fileUrl = fileResult.rows[0].file_url;
+      } else if (circ?.pdf_url) {
+        fileUrl = circ.pdf_url;
+      }
+
+      if (fileUrl) {
+        let buffer: Buffer | null = null;
+        let cleanPath = fileUrl;
+        if (fileUrl.startsWith('http://') || fileUrl.startsWith('https://')) {
+          cleanPath = new URL(fileUrl).pathname;
+        }
+        cleanPath = decodeURIComponent(cleanPath).replace(/^\/+/, '');
+        const absolutePath = path.join(process.cwd(), cleanPath);
+
+        if (fs.existsSync(absolutePath)) {
+          buffer = fs.readFileSync(absolutePath);
+        } else if (fileUrl.startsWith('http://') || fileUrl.startsWith('https://')) {
+          const pdfResp = await fetch(fileUrl);
+          if (pdfResp.ok) {
+            const arr = await pdfResp.arrayBuffer();
+            buffer = Buffer.from(arr);
           }
         }
-      } catch (err) {
-        this.logger.warn('Failed to extract raw PDF text on the fly', err);
+
+        if (buffer) {
+          const extracted = await this.pdfService.extractText(buffer);
+          if (extracted && extracted.trim().length > 0) {
+            pdfText = extracted.length > 14000
+              ? extracted.substring(0, 14000) + '\n... [TRUNCATED]'
+              : extracted;
+          }
+        }
       }
+    } catch (err) {
+      this.logger.warn(`Failed to extract raw PDF text for circular #${circularId}`, err);
     }
 
+    const contextSections: string[] = [];
+    if (pdfText) {
+      contextSections.push(`CIRCULAR PDF TEXT:\n${pdfText}`);
+    }
+    if (contextTasks.length > 0) {
+      contextSections.push(
+        `EXTRACTED COMPLIANCE TASKS:\n${contextTasks.map((t, i) => `${i + 1}. ${t}`).join('\n')}`,
+      );
+    }
     const contextBlock =
-      contextTasks.length > 0
-        ? contextTasks.map((t, i) => `${i + 1}. ${t}`).join('\n')
-        : (pdfText ? `RAW PDF TEXT:\n${pdfText}` : 'No compliance tasks or PDF text could be retrieved for this circular.');
+      contextSections.length > 0
+        ? contextSections.join('\n\n')
+        : 'No compliance tasks or PDF text could be retrieved for this circular.';
 
-    // ── Step 4: Ask Qwen3 ──────────────────────────────────────────────────
+    // ── Step 4: Ask configured AI model ────────────────────────────────────
     const messages = [
       {
         role: 'system',
-        content: `You are a precise Compliance Assistant. You help compliance officers understand regulatory circulars.
+        content: `You are a precise Compliance Assistant for Indian co-operative banks (UCBs, DCCBs, credit societies). You help compliance officers understand regulatory circulars.
 
 CIRCULAR DETAILS:
 ${circularInfo}
 
-RELEVANT COMPLIANCE TASKS OR PDF CONTENT:
 ${contextBlock}
 
 Instructions:
-- Answer using the Circular Details and Context provided above.
-- If the user asks about the summary, title, or authority, answer using the CIRCULAR DETAILS.
-- If the user asks about specific rules, deadlines, or penalties, and the information is not in the context above, clearly state that the information is not present in the extracted summary or tasks.
-- Do not make up deadlines, amounts, or rules that are not stated.`
+- Answer strictly using the Circular Details, PDF Text, and Extracted Tasks provided above.
+- Do NOT say you cannot read PDFs — the extracted PDF text is already provided above when available.
+- Cite specific clause/paragraph references when present in the text.
+- If a specific rule, deadline, penalty, or external website check is not in the provided text, clearly state that it is not present in this circular's text.
+- Do not fabricate deadlines, amounts, or rules that are not stated.`
       },
       {
         role: 'user',
@@ -659,9 +690,9 @@ Instructions:
         model: this.modelName,
         messages,
         stream: false,
-        temperature: 0.2,   // Low temperature = factual, less hallucination
-        max_tokens: 1024,
-        top_p: 0.9,
+        ...(this.provider === 'openai'
+          ? { max_completion_tokens: 1500 }
+          : { temperature: 0.2, max_tokens: 1500, top_p: 0.9 }),
       }),
     });
 
@@ -687,7 +718,7 @@ Instructions:
     const thoughts = thinkMatch ? thinkMatch[1].trim() : '';
     const answer = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
 
-    return { thoughts, response: answer };
+    return { thoughts, response: answer, provider: this.provider, model: this.modelName };
   }
 
   // ─── Amendment Detection (nomic-embed-text + Qwen3) ─────────────────────────
@@ -739,8 +770,9 @@ Reply with only one word: YES or NO.`
             model: this.modelName,
             messages,
             stream: false,
-            temperature: 0,
-            max_tokens: 5,
+            ...(this.provider === 'openai'
+              ? { max_completion_tokens: 5 }
+              : { temperature: 0, max_tokens: 5 }),
           }),
         });
         
@@ -798,7 +830,7 @@ No explanation, no markdown, no extra text. Only the JSON object.`,
           model: this.modelName,
           messages,
           response_format: { type: 'json_object' },
-          temperature: 0.1,
+          ...(this.provider === 'openai' ? {} : { temperature: 0.1 }),
         }),
       });
 
@@ -929,9 +961,9 @@ INSTRUCTIONS:
         model: this.modelName,
         messages,
         stream: false,
-        temperature: 0.2,
-        max_tokens: 1500,
-        top_p: 0.9,
+        ...(this.provider === 'openai'
+          ? { max_completion_tokens: 1500 }
+          : { temperature: 0.2, max_tokens: 1500, top_p: 0.9 }),
       }),
     });
 
@@ -1038,7 +1070,7 @@ No markdown, no explanation. Only the JSON object.`,
           messages,
           response_format: { type: 'json_object' },
           stream: false,
-          temperature: 0,
+          ...(this.provider === 'openai' ? {} : { temperature: 0 }),
         }),
       });
 

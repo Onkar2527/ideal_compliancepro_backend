@@ -1,4 +1,4 @@
-import { Controller, Get, Post, Delete, Patch, Param, Req, Body, BadRequestException, NotFoundException, Sse, MessageEvent, Query } from '@nestjs/common';
+import { Controller, Get, Post, Delete, Patch, Param, Req, Body, BadRequestException, NotFoundException, InternalServerErrorException, Sse, MessageEvent, Query } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { Observable, fromEvent } from 'rxjs';
 import { map } from 'rxjs/operators';
@@ -149,9 +149,14 @@ export class CircularsController {
     if (!question) {
       throw new BadRequestException('Missing question field');
     }
-    const result = await this.aiService.chatWithCircular(parseInt(id, 10), question);
-    // result contains { thoughts, response } — thoughts may be empty string if model didn't think
-    return result;
+    try {
+      const result = await this.aiService.chatWithCircular(parseInt(id, 10), question);
+      return result;
+    } catch (err: any) {
+      const msg = err?.message || 'AI chat failed';
+      console.error(`[chatWithCircular] circular=${id} failed:`, err);
+      throw new InternalServerErrorException(msg);
+    }
   }
 
   @Post(':id/compare')
