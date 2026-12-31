@@ -130,7 +130,7 @@ export class CircularsProcessor extends WorkerHost {
 
         // Generate tasks automatically through AI
         for (const task of tasks) {
-          if (await this.saveTask(data.circularId, task, extractedData.priority)) savedCount++;
+          if (await this.saveTask(data.circularId, task, extractedData.priority, text, extractedData.reference_no || existingCirc?.reference_no)) savedCount++;
         }
       } catch (err: any) {
         this.logger.error(`[CircularsProcessor] Error processing file ${fileName}`, err);
@@ -353,7 +353,7 @@ export class CircularsProcessor extends WorkerHost {
       // Generate tasks automatically through AI
       let savedCount = 0;
       for (const task of tasks) {
-        if (await this.saveTask(circular.id, task, extractedData.priority)) savedCount++;
+        if (await this.saveTask(circular.id, task, extractedData.priority, text, extractedData.reference_no)) savedCount++;
       }
 
       await this.logProgress(circular.id, 'COMPLETED', `Finished circular processing: AI metadata updated and ${savedCount} tasks generated successfully`);
@@ -404,10 +404,37 @@ export class CircularsProcessor extends WorkerHost {
     return null;
   }
 
+  private verifyExcerptInText(excerpt: string | null | undefined, fullText: string | undefined): boolean {
+    if (!excerpt || !fullText) return false;
+    const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+    const normExcerpt = norm(excerpt);
+    const normFull = norm(fullText);
+    if (normExcerpt.length < 18) return false;
+    if (normFull.includes(normExcerpt)) return true;
+    // Allow partial match if first 60% of words appear verbatim
+    const words = normExcerpt.split(' ');
+    const snippet = words.slice(0, Math.max(6, Math.floor(words.length * 0.6))).join(' ');
+    return snippet.length >= 20 && normFull.includes(snippet);
+  }
+
   private async saveTask(
     circularId: number,
-    task: { description?: string; header_id?: number | null; header_name?: string | null; priority?: string | null },
+    task: {
+      description?: string;
+      title?: string | null;
+      header_id?: number | null;
+      header_name?: string | null;
+      priority?: string | null;
+      source_paragraph?: string | null;
+      source_page?: number | null;
+      source_excerpt?: string | null;
+      frequency?: string | null;
+      deadline_text?: string | null;
+      requires_cbs_change?: boolean | null;
+    },
     fallbackPriority?: string | null,
+    rawPdfText?: string,
+    referenceNo?: string | null,
   ): Promise<boolean> {
     const description = task?.description?.trim();
     if (!description) return false;
@@ -415,15 +442,80 @@ export class CircularsProcessor extends WorkerHost {
     const headerId = await this.resolveTaskHeaderId(task);
     const priority = task?.priority?.trim() || fallbackPriority?.trim() || 'Medium';
 
+    // Save linked regulatory obligation first (Option B architecture)
+    let obligationId: number | null = null;
+    try {
+      const citationVerified = this.verifyExcerptInText(task?.source_excerpt, rawPdfText);
+      const verificationStatus = citationVerified ? 'AI_EXTRACTED' : 'NEEDS_CLARIFICATION';
+      const countRes = await this.db.query(
+        `SELECT COUNT(*)::int AS cnt FROM circular_obligation WHERE circular_id = $1`,
+        [circularId],
+      );
+      const nextNum = String((countRes.rows[0]?.cnt || 0) + 1).padStart(2, '0');
+      const refSlug = (referenceNo || `C${circularId}`)
+        .replace(/[^a-zA-Z0-9]+/g, '-')
+        .replace(/^-|-$/g, '')
+        .slice(0, 40)
+        .toUpperCase();
+      const obligationCode = `OBL-${refSlug}-${circularId}-${nextNum}`;
+      const oblTitle = task?.title?.trim() || description.slice(0, 90);
+      const sourcePage =
+        task?.source_page !== undefined && task?.source_page !== null && !isNaN(Number(task.source_page))
+          ? Number(task.source_page)
+          : null;
+
+      // Check if an identical obligation already exists for this circular (dedup guard)
+      const dupRes = await this.db.query(
+        `SELECT id FROM circular_obligation
+         WHERE circular_id = $1
+           AND LOWER(REGEXP_REPLACE(TRIM(obligation_text), '\\s+', ' ', 'g')) = LOWER(REGEXP_REPLACE(TRIM($2), '\\s+', ' ', 'g'))
+         LIMIT 1`,
+        [circularId, description],
+      );
+      if (dupRes.rows.length > 0) {
+        obligationId = dupRes.rows[0].id;
+      } else {
+        const oblRes = await this.db.query(
+          `INSERT INTO circular_obligation (
+             circular_id, obligation_code, title, obligation_text,
+             source_paragraph, source_page, source_excerpt, citation_verified,
+             department_header_id, priority, frequency, deadline_text,
+             requires_cbs_change, verification_status
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+           ON CONFLICT DO NOTHING
+           RETURNING id`,
+          [
+            circularId,
+            obligationCode,
+            oblTitle,
+            description,
+            task?.source_paragraph?.trim() || null,
+            sourcePage,
+            task?.source_excerpt?.trim() || null,
+            citationVerified,
+            headerId,
+            priority,
+            task?.frequency?.trim() || null,
+            task?.deadline_text?.trim() || null,
+            Boolean(task?.requires_cbs_change),
+            verificationStatus,
+          ],
+        );
+        obligationId = oblRes.rows[0]?.id ?? null;
+      }
+    } catch (oblErr: any) {
+      this.logger.warn(`Failed to save circular_obligation for circular #${circularId}: ${oblErr?.message || oblErr}`);
+    }
+
     try {
       if (process.env.ENABLE_OLLAMA === 'true') {
         try {
           const embedding = await this.aiService.generateEmbedding(description);
           const embeddingString = `[${embedding.join(',')}]`;
           await this.db.query(
-            `INSERT INTO compliance_task (circular_id, description, header_id, priority, status, embedding)
-             VALUES ($1, $2, $3, $4, 'PENDING', $5)`,
-            [circularId, description, headerId, priority, embeddingString],
+            `INSERT INTO compliance_task (circular_id, description, header_id, priority, status, embedding, obligation_id)
+             VALUES ($1, $2, $3, $4, 'PENDING', $5, $6)`,
+            [circularId, description, headerId, priority, embeddingString, obligationId],
           );
           return true;
         } catch (embErr) {
@@ -432,9 +524,9 @@ export class CircularsProcessor extends WorkerHost {
       }
 
       await this.db.query(
-        `INSERT INTO compliance_task (circular_id, description, header_id, priority, status)
-         VALUES ($1, $2, $3, $4, 'PENDING')`,
-        [circularId, description, headerId, priority],
+        `INSERT INTO compliance_task (circular_id, description, header_id, priority, status, obligation_id)
+         VALUES ($1, $2, $3, $4, 'PENDING', $5)`,
+        [circularId, description, headerId, priority, obligationId],
       );
       return true;
     } catch (saveErr: any) {

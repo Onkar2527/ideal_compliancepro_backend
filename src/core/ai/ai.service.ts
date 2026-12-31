@@ -9,9 +9,16 @@ import * as path from 'path';
 
 export interface ExtractedTask {
   description: string;
+  title?: string | null;
   header_id?: number | null;
   header_name?: string | null;
   priority?: string | null;
+  source_paragraph?: string | null;
+  source_page?: number | null;
+  source_excerpt?: string | null;
+  frequency?: string | null;
+  deadline_text?: string | null;
+  requires_cbs_change?: boolean | null;
 }
 
 export interface ExtractedData {
@@ -153,10 +160,17 @@ Return ONLY a valid JSON object matching this exact schema:
   "penalty_description": "string (or null)",
   "tasks": [
     {
-      "description": "Clear, actionable, self-contained compliance task or operational instruction for the bank/department.",
+      "title": "Short 4-8 word obligation title",
+      "description": "Clear, actionable, self-contained compliance obligation/task for the bank/department.",
       "header_id": number (The matching id from Available Task Headers above, or null if none fit),
       "header_name": "string (The exact matching name from Available Task Headers above, or null)",
-      "priority": "Critical, High, Medium, or Low"
+      "priority": "Critical, High, Medium, or Low",
+      "source_paragraph": "string (Exact paragraph/clause/section reference, e.g. 'Para 4.2(b)', 'Section 3', or null)",
+      "source_page": number (Estimated 1-based PDF page number where this obligation appears, or null),
+      "source_excerpt": "string (Short verbatim quote copied directly from the circular text supporting this obligation, 1-2 sentences, or null)",
+      "frequency": "string (One-time, Daily, Monthly, Quarterly, Half-yearly, Yearly, or Event-based)",
+      "deadline_text": "string (Exact effective date or compliance deadline mentioned, or null)",
+      "requires_cbs_change": boolean (true if this requires a CBS/GL/IT system parameter, freeze, validation, or reporting change)
     }
   ]
 }
@@ -348,7 +362,29 @@ No explanation, no markdown code fence, no extra text. Only the JSON object.`,
           is_penalty_applicable: !!parsed.is_penalty_applicable,
           penalty_amount: parsed.penalty_amount || null,
           penalty_description: parsed.penalty_description || null,
-          tasks: Array.isArray(parsed.tasks) ? parsed.tasks.map((item: any) => ({ description: String(item.description || '').trim() })) : []
+          tasks: Array.isArray(parsed.tasks)
+            ? parsed.tasks
+                .filter((item: any) => item && String(item.description || '').trim().length > 0)
+                .map((item: any) => ({
+                  title: item.title ? String(item.title).trim() : null,
+                  description: String(item.description || '').trim(),
+                  header_id:
+                    item.header_id !== undefined && item.header_id !== null && !isNaN(Number(item.header_id))
+                      ? Number(item.header_id)
+                      : null,
+                  header_name: item.header_name ? String(item.header_name).trim() : null,
+                  priority: item.priority ? String(item.priority).trim() : null,
+                  source_paragraph: item.source_paragraph ? String(item.source_paragraph).trim() : null,
+                  source_page:
+                    item.source_page !== undefined && item.source_page !== null && !isNaN(Number(item.source_page))
+                      ? Number(item.source_page)
+                      : null,
+                  source_excerpt: item.source_excerpt ? String(item.source_excerpt).trim() : null,
+                  frequency: item.frequency ? String(item.frequency).trim() : null,
+                  deadline_text: item.deadline_text ? String(item.deadline_text).trim() : null,
+                  requires_cbs_change: Boolean(item.requires_cbs_change),
+                }))
+            : []
         };
       } catch (err) {
         console.log('[AI STAGE 7 ERROR] JSON Parse failed!');

@@ -30,6 +30,7 @@ import { ReportsModule } from './modules/reports/reports.module';
 import { MasterBulkUploadModule } from './modules/master-bulk-upload/master-bulk-upload.module';
 import { TranslationModule } from './modules/translation/translation.module';
 import { HolidaysModule } from './modules/holidays/holidays.module';
+import { ObligationsModule } from './modules/obligations/obligations.module';
 
 @Module({
   imports: [
@@ -73,7 +74,8 @@ import { HolidaysModule } from './modules/holidays/holidays.module';
     ReportsModule,
     MasterBulkUploadModule,
     TranslationModule,
-    HolidaysModule
+    HolidaysModule,
+    ObligationsModule
   ],
   controllers: [AppController],
   providers: [
