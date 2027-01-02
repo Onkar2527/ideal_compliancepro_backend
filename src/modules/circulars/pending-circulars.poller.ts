@@ -55,12 +55,16 @@ export class PendingCircularsPollerService implements OnModuleInit {
       const availableSlots = Math.min(this.batchSize, this.maxQueued - (waiting + active));
       if (availableSlots <= 0) return;
 
+      // When queue is completely idle, also recover stuck QUEUED / PROCESSING circulars with no tasks
+      const queueIsIdle = waiting === 0 && active === 0;
+      const targetStatuses = queueIsIdle ? `('PENDING', 'QUEUED', 'PROCESSING')` : `('PENDING')`;
+
       const res = await this.db.query(
         `
-        SELECT c.id, c.reference_no, c.pdf_url, a.name AS authority
+        SELECT c.id, c.reference_no, c.pdf_url, c.ai_processing_status, a.name AS authority
         FROM circular c
         LEFT JOIN authority a ON a.id = c.authority_id
-        WHERE c.ai_processing_status = 'PENDING'
+        WHERE c.ai_processing_status IN ${targetStatuses}
           AND c.pdf_url IS NOT NULL
           AND TRIM(c.pdf_url) <> ''
           AND COALESCE(c.is_withdrawn, false) = false
@@ -83,29 +87,46 @@ export class PendingCircularsPollerService implements OnModuleInit {
 
         if (fileUrls.length === 0) continue;
 
+        const prevStatus = String(row.ai_processing_status || 'PENDING').toUpperCase();
         // Atomically mark PROCESSING before pushing to Redis to prevent duplicate queuing
         const locked = await this.db.query(
           `UPDATE circular
            SET ai_processing_status = 'PROCESSING'
-           WHERE id = $1 AND ai_processing_status = 'PENDING'
+           WHERE id = $1 AND ai_processing_status IN ('PENDING', 'QUEUED', 'PROCESSING')
            RETURNING id`,
           [row.id],
         );
 
         if (locked.rowCount === 0) continue;
 
+        const jobId = `auto-pending-${row.id}`;
+        // If an old failed/stalled job with the same jobId exists, remove it so BullMQ accepts the retry
+        try {
+          const existingJob = await this.circularsQueue.getJob(jobId);
+          if (existingJob) {
+            const state = await existingJob.getState();
+            if (state === 'failed' || state === 'completed') {
+              await existingJob.remove();
+            } else if (state === 'waiting' || state === 'active' || state === 'delayed') {
+              continue;
+            }
+          }
+        } catch {
+          // ignore lookup errors and proceed to enqueue
+        }
+
         await this.circularsQueue.add(
           'processCircularFiles',
           { circularId: Number(row.id), fileUrls },
           {
-            jobId: `auto-pending-${row.id}`,
+            jobId,
             removeOnComplete: true,
             removeOnFail: false,
           },
         );
 
         this.logger.log(
-          `Auto-queued pending circular #${row.id} [${row.authority || 'Unknown'}] ${row.reference_no || ''}`,
+          `${prevStatus === 'PENDING' ? 'Auto-queued pending' : `Recovered stuck (${prevStatus})`} circular #${row.id} [${row.authority || 'Unknown'}] ${row.reference_no || ''}`,
         );
       }
     } catch (err: any) {
