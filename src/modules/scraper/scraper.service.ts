@@ -28,10 +28,21 @@ export class ScraperService implements OnModuleInit {
     this.startContinuousScraping();
   }
 
+  private readonly rbiIndexUrl = 'https://www.rbi.org.in/notifications/index-to-rbi-circulars';
+  private readonly rbiBrowserHeaders = {
+    'User-Agent':
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,application/pdf,*/*;q=0.8',
+    'Accept-Language': 'en-US,en;q=0.9',
+    Referer: 'https://www.rbi.org.in/',
+  };
+
   async runDryRun() {
-    this.logger.log('Starting DRY RUN scrape (fetching 10 oldest circulars from default page)...');
-    const rbiUrl = 'https://www.rbi.org.in/Scripts/BS_CircularIndexDisplay.aspx';
-    const response = await axios.get(rbiUrl);
+    this.logger.log('Starting DRY RUN scrape (fetching 10 oldest circulars from new RBI index page)...');
+    const response = await axios.get(this.rbiIndexUrl, {
+      headers: this.rbiBrowserHeaders,
+      timeout: 30000,
+    });
     await this.parseAndInsertCirculars(response.data, 10);
     this.logger.log('DRY RUN completed.');
   }
@@ -43,17 +54,19 @@ export class ScraperService implements OnModuleInit {
         // Scrape NABARD circulars for current year
         await this.scrapeNabardCirculars();
 
-        // Scrape RBI circulars
+        // Scrape RBI circulars (new Angular SSR site — direct HTTP, no Puppeteer needed)
         if (isInitialRun) {
           await this.fetchHistoricalCirculars();
           isInitialRun = false;
         } else {
-          const rbiUrl = 'https://www.rbi.org.in/Scripts/BS_CircularIndexDisplay.aspx';
-          const response = await axios.get(rbiUrl);
+          const response = await axios.get(this.rbiIndexUrl, {
+            headers: this.rbiBrowserHeaders,
+            timeout: 30000,
+          });
           await this.parseAndInsertCirculars(response.data);
         }
 
-        // Also check RBI Notifications page (catches Master Directions / items not yet on BS_CircularIndexDisplay)
+        // Also check other new RBI notification feeds (standalone circulars & amendment directions)
         await this.scrapeRbiNotifications();
       } catch (err: any) {
         this.logger.error('Error in scraping loop', err.stack);
@@ -159,97 +172,58 @@ export class ScraperService implements OnModuleInit {
     return candidatePaths[0];
   }
 
+  private resolveRbiUrl(href: string): string {
+    const clean = String(href || '').trim();
+    if (!clean) return '';
+    if (clean.startsWith('http://') || clean.startsWith('https://')) return clean;
+    if (clean.startsWith('/')) return `https://www.rbi.org.in${clean}`;
+    return `https://www.rbi.org.in/Scripts/${clean.replace(/^\/+/, '')}`;
+  }
+
+  private extractRbiDetailPdfUrl(html: string): string | null {
+    const $detail = cheerio.load(html);
+    const candidates: string[] = [];
+    $detail('a[href]').each((_, el) => {
+      const href = String($detail(el).attr('href') || '').trim();
+      if (!href || !/\.pdf(\?|$)/i.test(href)) return;
+      const lower = href.toLowerCase();
+      // Skip global header/menu PDFs (e.g. Utkarsh Vision & Values)
+      if (lower.includes('/about-us/') || lower.includes('utkarsh')) return;
+      candidates.push(this.resolveRbiUrl(href));
+    });
+
+    if (candidates.length === 0) return null;
+    // Prefer official notification PDF hosted on media.rbi.org.in/notifications/ or rbidocs.rbi.org.in/rdocs/
+    const preferred =
+      candidates.find(u => u.toLowerCase().includes('media.rbi.org.in/notifications/')) ||
+      candidates.find(u => u.toLowerCase().includes('rbidocs.rbi.org.in/rdocs/')) ||
+      candidates[0];
+    return preferred;
+  }
+
   private async fetchHistoricalCirculars(range?: { startDate: Date; endDate: Date }) {
     if (this.isRbiScraping) {
       this.logger.warn('RBI historical scraping is already in progress, skipping duplicate run.');
       return;
     }
     this.isRbiScraping = true;
-    this.logger.log('Starting historical scraping using Puppeteer...');
-    const puppeteerModule = await import('puppeteer');
-    const puppeteer = puppeteerModule.default || puppeteerModule;
-    const executablePath = this.getBrowserExecutablePath();
-    if (executablePath) {
-      this.logger.log(`Using browser executable: ${executablePath}`);
-    }
-
-    const browser = await puppeteer.launch({
-      headless: true,
-      ...(executablePath ? { executablePath } : {}),
-      args: ['--no-sandbox', '--disable-setuid-sandbox'],
-    });
     try {
-      const page = await browser.newPage();
-      await page.goto('https://www.rbi.org.in/Scripts/BS_CircularIndexDisplay.aspx', { waitUntil: 'networkidle2' });
-
-      const years = await page.evaluate(() => {
-        const yearsList: string[] = [];
-        const anchors = document.querySelectorAll('h2.year a');
-        for (const a of Array.from(anchors)) {
-          const text = (a as HTMLElement).innerText.trim();
-          if (text === 'Archives') break;
-          if (text.match(/^\d{4}$/)) yearsList.push(text);
-        }
-        return yearsList;
-      });
-
-      this.logger.log(`Found active years to scrape: ${years.join(', ')}`);
-      years.sort((a, b) => parseInt(a) - parseInt(b));
-
-      let startYear = 2017;
-      let endYear = new Date().getUTCFullYear();
-
-      if (range) {
-        startYear = range.startDate.getUTCFullYear();
-        endYear = range.endDate.getUTCFullYear();
-        this.logger.log(`Scraping custom date range: ${range.startDate.toISOString().split('T')[0]} to ${range.endDate.toISOString().split('T')[0]}`);
-      } else {
-        const state = await this.db.findOne('SELECT * FROM scraper_state WHERE authority_name = $1', ['RBI']);
-        const lastProcessedDate = state?.last_processed_date ? new Date(state.last_processed_date) : null;
-        if (lastProcessedDate) {
-          startYear = Math.max(2017, lastProcessedDate.getFullYear());
-          this.logger.log(`Found last_processed_date: ${lastProcessedDate.toISOString()}. Resuming from year ${startYear}.`);
-        } else {
-          this.logger.log('No last_processed_date for RBI. Starting historical scrape from year 2017.');
-        }
-      }
-
-      const yearsToScrape = years.filter(y => {
-        const yr = parseInt(y, 10);
-        return yr >= startYear && yr <= endYear;
-      });
-
-      for (const year of yearsToScrape) {
-        this.logger.log(`Scraping year: ${year}...`);
-
-        await page.evaluate((y) => {
-          // First click the year to open the accordion
-          const yearBtn = document.getElementById(`btn${y}`);
-          if (yearBtn) yearBtn.click();
-        }, year);
-
-        await new Promise(r => setTimeout(r, 1000));
-
-        await page.evaluate((y) => {
-          // Then click 'All Months'
-          const btn = document.getElementById(`${y}0`);
-          if (btn) btn.click();
-        }, year);
-
+      this.logger.log(`Fetching RBI circulars from new SSR site: ${this.rbiIndexUrl}`);
+      const pagesToFetch = [
+        'https://www.rbi.org.in/notifications/index-to-rbi-circulars',
+      ];
+      for (const pageUrl of pagesToFetch) {
         try {
-          // Wait until the table updates (we can check if the first circular year is the requested year)
-          await new Promise(r => setTimeout(r, 8000)); // wait longer for AJAX
-        } catch (e) {
-          this.logger.warn(`Wait for nav timeout for year ${year}, proceeding anyway`);
+          const res = await axios.get(pageUrl, {
+            headers: this.rbiBrowserHeaders,
+            timeout: 30000,
+          });
+          await this.parseAndInsertCirculars(res.data, undefined, range);
+        } catch (err: any) {
+          this.logger.warn(`Failed to fetch ${pageUrl}: ${err?.message || err}`);
         }
-
-        const html = await page.content();
-        await this.parseAndInsertCirculars(html, undefined, range);
-
-        await new Promise(r => setTimeout(r, 5000));
       }
     } finally {
-      await browser.close();
       this.isRbiScraping = false;
     }
   }
@@ -261,41 +235,63 @@ export class ScraperService implements OnModuleInit {
     const $ = cheerio.load(html);
     const circulars: { date: string; title: string; reference_no?: string | null; link: string; isWithdrawn?: boolean }[] = [];
 
-    $('table.tablebg tr').each((i, element) => {
+    // Support both new Angular SSR table (`table tr`) and legacy `table.tablebg tr`
+    const rows = $('table.tablebg tr').length > 1 ? $('table.tablebg tr') : $('table tr');
+
+    rows.each((i, element) => {
       if (i === 0) return;
       const tds = $(element).find('td');
-      if (tds.length >= 2) {
-        const linkElement = $(tds[0]).find('a');
-        const link = linkElement.attr('href') || '';
-        const rawRefNo = $(tds[0]).text().replace(/\s+/g, ' ').trim();
-        const dateText = $(tds[1]).text().trim();
+      if (tds.length < 2) return;
 
-        // Subject is in column 3 (index 3) on RBI table; fallback to column 2 if table has 3 columns
-        let subject = '';
-        if (tds.length >= 4) {
-          subject = $(tds[3]).text().replace(/\s+/g, ' ').trim();
-        } else if (tds.length === 3) {
-          subject = $(tds[2]).text().replace(/\s+/g, ' ').trim();
-        }
+      const linkElement = $(tds[0]).find('a').first();
+      const link = linkElement.attr('href') || '';
+      const rawRefText = $(tds[0]).text().replace(/\s+/g, ' ').trim();
+      const dateText = $(tds[1]).text().replace(/\s+/g, ' ').trim();
 
-        // Use subject as the clean human-readable title, fallback to reference number
-        const title = subject && subject.length > 3 ? subject : rawRefNo;
-        const referenceNo = rawRefNo && rawRefNo !== title ? rawRefNo : null;
+      // Subject is in column 3 (index 3) for both legacy & new 5-column table
+      let subject = '';
+      if (tds.length >= 4) {
+        subject = $(tds[3]).text().replace(/\s+/g, ' ').replace(/\s+,/g, ',').trim();
+      } else if (tds.length === 3) {
+        subject = $(tds[2]).text().replace(/\s+/g, ' ').replace(/\s+,/g, ',').trim();
+      }
 
-        const rowHtml = $(element).html() || '';
-        const isWithdrawn = (rowHtml.toLowerCase().includes('withdrawn') && (rowHtml.toLowerCase().includes('red') || rowHtml.toLowerCase().includes('#ff0000'))) || title.toLowerCase().includes('[withdrawn]');
+      // Extract clean reference number token (e.g., RBI/2026-27/352 or RBI/DOR/2026-27/351)
+      const rbiRefMatch = rawRefText.match(/RBI\/[A-Z0-9\-\/]+/i);
+      const cleanRefNo = rbiRefMatch ? rbiRefMatch[0].trim() : rawRefText;
 
-        if (dateText && title && link) {
-          circulars.push({
-            date: dateText,
-            title,
-            reference_no: referenceNo,
-            link: link.startsWith('http') ? link : `https://www.rbi.org.in/Scripts/${link}`,
-            isWithdrawn
-          });
-        }
+      const title = subject && subject.length > 3 ? subject : cleanRefNo;
+      const referenceNo = cleanRefNo && cleanRefNo !== title ? cleanRefNo : null;
+
+      const rowHtml = $(element).html() || '';
+      const isWithdrawn =
+        (rowHtml.toLowerCase().includes('withdrawn') &&
+          (rowHtml.toLowerCase().includes('red') || rowHtml.toLowerCase().includes('#ff0000'))) ||
+        title.toLowerCase().includes('[withdrawn]');
+
+      if (dateText && title && link) {
+        circulars.push({
+          date: dateText,
+          title,
+          reference_no: referenceNo,
+          link: this.resolveRbiUrl(link),
+          isWithdrawn,
+        });
       }
     });
+
+    if (circulars.length === 0) {
+      this.logger.warn('No circular rows parsed from RBI HTML page.');
+      return;
+    }
+
+    const normalizeTitle = (t: string) =>
+      String(t || '')
+        .toLowerCase()
+        .replace(/[–—-]/g, ' ')
+        .replace(/[^a-z0-9\s]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
 
     let circularsToProcess = circulars.reverse();
     if (limit) {
@@ -303,9 +299,31 @@ export class ScraperService implements OnModuleInit {
     }
 
     let newestDate: Date | null = null;
+    const authority = await this.db.findOne(
+      'SELECT id FROM authority WHERE name = $1 OR name LIKE $2',
+      ['Reserve Bank of India (RBI)', '%RBI%'],
+    );
+    if (!authority) {
+      this.logger.error('RBI Authority not found in DB!');
+      return;
+    }
+
+    // Preload existing RBI circular keys to avoid duplicates across punctuation changes on new site
+    const existingRes = await this.db.query(
+      `SELECT title, reference_no, portal_website FROM circular WHERE authority_id = $1`,
+      [authority.id],
+    );
+    const existingTitles = new Set<string>();
+    const existingRefs = new Set<string>();
+    const existingUrls = new Set<string>();
+    for (const r of existingRes.rows) {
+      if (r.title) existingTitles.add(normalizeTitle(r.title));
+      if (r.reference_no) existingRefs.add(String(r.reference_no).trim().toLowerCase());
+      if (r.portal_website) existingUrls.add(String(r.portal_website).trim().toLowerCase());
+    }
 
     for (const circular of circularsToProcess) {
-      let dateStr = circular.date.trim();
+      const dateStr = circular.date.trim();
       let circularDate: Date = new Date('invalid');
 
       // Match DD.MM.YYYY, DD/MM/YYYY, DD-MM-YYYY
@@ -318,7 +336,7 @@ export class ScraperService implements OnModuleInit {
         const y = match[3];
         circularDate = new Date(`${y}-${m}-${d}T00:00:00Z`);
       } else {
-        // Fallback for formats like "March 10 2021" or "10 March 2021"
+        // Handles "December 29, 2026" (new RBI site), "March 10 2021", etc.
         const tempDate = new Date(dateStr);
         if (!isNaN(tempDate.getTime())) {
           const y = tempDate.getFullYear();
@@ -337,44 +355,36 @@ export class ScraperService implements OnModuleInit {
         continue;
       }
 
-      // if (lastProcessedDate && circularDate <= lastProcessedDate) {
-      //   continue; 
-      // }
+      const normTitle = normalizeTitle(circular.title);
+      const normRef = circular.reference_no ? circular.reference_no.trim().toLowerCase() : '';
+      const normUrl = circular.link.trim().toLowerCase();
 
-      const exists = await this.db.findOne('SELECT id FROM circular WHERE title = $1', [circular.title]);
-      if (exists) {
+      if (
+        existingTitles.has(normTitle) ||
+        (normRef && existingRefs.has(normRef)) ||
+        existingUrls.has(normUrl)
+      ) {
         continue;
       }
 
-      this.logger.log(`Found new circular: ${circular.title}`);
-      const authority = await this.db.findOne('SELECT id FROM authority WHERE name = $1 OR name LIKE $2', ['Reserve Bank of India (RBI)', '%RBI%']);
-      if (!authority) {
-        this.logger.error('RBI Authority not found in DB!');
-        continue;
-      }
+      this.logger.log(`Found new circular: ${circular.reference_no || ''} ${circular.title}`);
 
-      let pdfBuffer = null;
+      let pdfBuffer: Buffer | null = null;
       let pdfName = 'circular.pdf';
 
       try {
-        const browserHeaders = {
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,application/pdf,*/*;q=0.8',
-          'Accept-Language': 'en-US,en;q=0.9',
-          Referer: 'https://www.rbi.org.in/Scripts/BS_CircularIndexDisplay.aspx',
-        };
-        const detailPage = await axios.get(circular.link, { headers: browserHeaders, timeout: 30000 });
-        const $detail = cheerio.load(detailPage.data);
-        const pdfLink = $detail('a').filter((i, el) => $(el).attr('href')?.toLowerCase().endsWith('.pdf')).attr('href');
+        const detailPage = await axios.get(circular.link, {
+          headers: this.rbiBrowserHeaders,
+          timeout: 30000,
+        });
+        const actualPdfLink = this.extractRbiDetailPdfUrl(detailPage.data);
 
-        if (pdfLink) {
-          const actualPdfLink = pdfLink.startsWith('http') ? pdfLink : `https://www.rbi.org.in/Scripts/${pdfLink}`;
+        if (actualPdfLink) {
           const pdfResponse = await axios.get(actualPdfLink, {
             responseType: 'arraybuffer',
             timeout: 45000,
             headers: {
-              ...browserHeaders,
+              ...this.rbiBrowserHeaders,
               Accept: 'application/pdf,application/octet-stream,*/*;q=0.8',
               Referer: circular.link,
             },
@@ -383,13 +393,13 @@ export class ScraperService implements OnModuleInit {
           const headerStr = candidateBuf.subarray(0, 1024).toString('latin1');
           if (!headerStr.includes('%PDF-')) {
             this.logger.warn(
-              `Skipped invalid/blocked PDF for "${circular.title}" (${candidateBuf.length} bytes, missing %PDF- header — likely RBI firewall page).`,
+              `Skipped invalid/blocked PDF for "${circular.title}" (${candidateBuf.length} bytes, missing %PDF- header).`,
             );
             pdfBuffer = null;
           } else {
             pdfBuffer = candidateBuf;
-            const urlParts = actualPdfLink.split('/');
-            pdfName = urlParts[urlParts.length - 1];
+            const urlParts = actualPdfLink.split('?')[0].split('/');
+            pdfName = urlParts[urlParts.length - 1] || 'circular.pdf';
           }
         }
       } catch (e: any) {
@@ -424,6 +434,9 @@ export class ScraperService implements OnModuleInit {
             is_withdrawn: circular.isWithdrawn,
           }).catch(e => this.logger.error(`Failed to insert circular ${circular.title}: ${e.message}`));
         }
+        existingTitles.add(normTitle);
+        if (normRef) existingRefs.add(normRef);
+        existingUrls.add(normUrl);
         this.logger.log(`Successfully processed circular: ${circular.title}`);
       } catch (e: any) {
         this.logger.error(`Failed to insert circular ${circular.title} into DB`, e.stack);
@@ -446,192 +459,199 @@ export class ScraperService implements OnModuleInit {
   }
 
   async scrapeRbiNotifications(): Promise<{ added: number; skipped: number }> {
-    this.logger.log('Checking RBI Notifications page (NotificationUser.aspx) for missing circulars...');
+    this.logger.log('Checking new RBI Whats-New Notifications feed for missing circulars...');
     let added = 0;
     let skipped = 0;
 
-    let authority = await this.db.findOne(
+    const authority = await this.db.findOne(
       `SELECT id FROM authority WHERE name ILIKE '%Reserve Bank%' OR name ILIKE '%RBI%' LIMIT 1`,
     );
     if (!authority) {
-      this.logger.warn('RBI authority not found in database. Skipping NotificationUser.aspx scrape.');
+      this.logger.warn('RBI authority not found in database. Skipping RBI notifications scrape.');
       return { added, skipped };
     }
 
-    const browserHeaders = {
-      'User-Agent':
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-      'Accept-Language': 'en-US,en;q=0.9',
-      Referer: 'https://www.rbi.org.in/',
-    };
+    const normalizeTitle = (t: string) =>
+      String(t || '')
+        .toLowerCase()
+        .replace(/[–—-]/g, ' ')
+        .replace(/[^a-z0-9\s]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
 
-    try {
-      const res = await axios.get('https://www.rbi.org.in/Scripts/NotificationUser.aspx', {
-        headers: browserHeaders,
-        timeout: 30000,
-      });
-      const $ = cheerio.load(res.data);
-
-      let currentDateText = '';
-      const items: { dateText: string; title: string; detailLink: string; pdfLink: string }[] = [];
-
-      $('table.tablebg tr').each((_, tr) => {
-        const $tr = $(tr);
-        const hdr = $tr.find('td.tableheader');
-        if (hdr.length) {
-          currentDateText = hdr.text().replace(/\s+/g, ' ').trim();
-          return;
-        }
-        const titleEl = $tr.find('a.link2').first();
-        if (!titleEl.length || !currentDateText) return;
-
-        const title = titleEl.text().replace(/\s+/g, ' ').trim();
-        const detailHref = titleEl.attr('href') || '';
-        const pdfEl = $tr.find('a[href$=".PDF"], a[href$=".pdf"]').first();
-        const pdfHref = pdfEl.attr('href') || '';
-
-        if (!title || !pdfHref) return;
-        items.push({
-          dateText: currentDateText,
-          title,
-          detailLink: detailHref.startsWith('http')
-            ? detailHref
-            : `https://www.rbi.org.in/Scripts/${detailHref.replace(/^\/+/, '')}`,
-          pdfLink: pdfHref.startsWith('http')
-            ? pdfHref
-            : `https://www.rbi.org.in/Scripts/${pdfHref.replace(/^\/+/, '')}`,
-        });
-      });
-
-      const normalizeTitle = (t: string) =>
-        String(t || '')
-          .toLowerCase()
-          .replace(/[–—-]/g, ' ')
-          .replace(/[^a-z0-9\s]/g, '')
-          .replace(/\s+/g, ' ')
-          .trim();
-
-      // Load existing RBI titles, portal links, and PDF filenames for strict zero-duplicate check
-      const existingRes = await this.db.query(
-        `SELECT title, portal_website, pdf_url FROM circular WHERE authority_id = $1`,
-        [authority.id],
-      );
-      const existingTitles = new Set<string>();
-      const existingUrls = new Set<string>();
-      const existingPdfKeys = new Set<string>();
-      for (const r of existingRes.rows) {
-        if (r.title) existingTitles.add(normalizeTitle(r.title));
-        if (r.portal_website) existingUrls.add(String(r.portal_website).trim().toLowerCase());
-        if (r.pdf_url) {
-          const fname = String(r.pdf_url).split('/').pop() || '';
-          const baseKey = fname.replace(/_[a-f0-9]{16}(\.pdf)$/i, '$1').toLowerCase();
-          if (baseKey) existingPdfKeys.add(baseKey);
-        }
+    // Load existing RBI titles, URLs, and PDF filenames for strict zero-duplicate check
+    const existingRes = await this.db.query(
+      `SELECT title, portal_website, pdf_url FROM circular WHERE authority_id = $1`,
+      [authority.id],
+    );
+    const existingTitles = new Set<string>();
+    const existingUrls = new Set<string>();
+    const existingPdfKeys = new Set<string>();
+    for (const r of existingRes.rows) {
+      if (r.title) existingTitles.add(normalizeTitle(r.title));
+      if (r.portal_website) existingUrls.add(String(r.portal_website).trim().toLowerCase());
+      if (r.pdf_url) {
+        const fname = String(r.pdf_url).split('/').pop() || '';
+        const baseKey = fname.replace(/_[a-f0-9]{16}(\.pdf)$/i, '$1').toLowerCase();
+        if (baseKey) existingPdfKeys.add(baseKey);
       }
+    }
 
-      let newestDate: Date | null = null;
+    // Check current month and previous month so month-rollover circulars (e.g. Dec 31 seen on Jan 2) are never missed
+    const now = new Date();
+    const monthsToCheck: { year: number; month: number }[] = [
+      { year: now.getFullYear(), month: now.getMonth() + 1 },
+    ];
+    const prev = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+    monthsToCheck.push({ year: prev.getFullYear(), month: prev.getMonth() + 1 });
 
-      // Process oldest-first so DB IDs stay chronological
-      for (const item of items.reverse()) {
-        const parsedDate = new Date(item.dateText);
-        if (isNaN(parsedDate.getTime())) continue;
-        const isoDate = `${parsedDate.getFullYear()}-${String(parsedDate.getMonth() + 1).padStart(2, '0')}-${String(parsedDate.getDate()).padStart(2, '0')}`;
+    let newestDate: Date | null = null;
 
-        // Only inspect recent items (last 60 days) to avoid backfilling archived notifications unexpectedly
-        const cutoff = new Date();
-        cutoff.setDate(cutoff.getDate() - 60);
-        if (parsedDate < cutoff) continue;
+    for (const { year, month } of monthsToCheck) {
+      const feedUrl = `https://www.rbi.org.in/whats-new?per_page=50&year=${year}&month=${month}&fn=notification`;
+      this.logger.log(`[RBI WhatsNew] Fetching ${feedUrl}`);
 
-        const normTitle = normalizeTitle(item.title);
-        const normDetailUrl = item.detailLink.trim().toLowerCase();
-        const remotePdfName = (item.pdfLink.split('/').pop() || '').toLowerCase();
+      try {
+        const res = await axios.get(feedUrl, {
+          headers: this.rbiBrowserHeaders,
+          timeout: 30000,
+        });
+        const $ = cheerio.load(res.data);
 
-        // Strict duplicate guard across title, source URL, and original PDF filename
-        if (
-          existingTitles.has(normTitle) ||
-          existingUrls.has(normDetailUrl) ||
-          (remotePdfName && existingPdfKeys.has(remotePdfName))
-        ) {
-          skipped++;
-          continue;
-        }
+        const items: { title: string; dateText: string; detailLink: string; pdfLink: string }[] = [];
+        const seenDetail = new Set<string>();
 
-        // Download PDF with full browser headers & verify %PDF- signature
-        try {
-          const pdfRes = await axios.get(item.pdfLink, {
-            responseType: 'arraybuffer',
-            timeout: 45000,
-            headers: {
-              ...browserHeaders,
-              Accept: 'application/pdf,application/octet-stream,*/*;q=0.8',
-              Referer: item.detailLink,
-            },
+        $('a[href^="/notifications/"]').each((_, el) => {
+          const href = String($(el).attr('href') || '').trim();
+          if (
+            !href ||
+            /index-to-rbi|master-|amendment-directions$|draft-notifications|standalone-circulars|circular-withdrawn/i.test(
+              href,
+            )
+          ) {
+            return;
+          }
+          if (seenDetail.has(href)) return;
+
+          const card = $(el).closest('.card, li.results__row');
+          const cardText = card.text().replace(/\s+/g, ' ').trim();
+          const dateMatch = cardText.match(/([A-Z][a-z]+\s+\d{1,2},\s+\d{4})/);
+          if (!dateMatch) return;
+
+          const pdfEl = card.find('a[href*=".pdf"], a[href*=".PDF"]').first();
+          const pdfHref = String(pdfEl.attr('href') || '').trim();
+          if (!pdfHref || pdfHref.toLowerCase().includes('utkarsh')) return;
+
+          let rawTitle = $(el).text().replace(/\s+/g, ' ').trim();
+          // Strip trailing accessible label suffix like ", Notifications, December 31, 2026"
+          rawTitle = rawTitle.replace(/,?\s*Notifications?,?\s*[A-Z][a-z]+\s+\d{1,2},\s+\d{4}.*$/i, '').trim();
+          rawTitle = rawTitle.replace(/\s+,/g, ',').replace(/,\s*$/, '').trim();
+          if (rawTitle.length < 5) return;
+
+          seenDetail.add(href);
+          items.push({
+            title: rawTitle,
+            dateText: dateMatch[1],
+            detailLink: this.resolveRbiUrl(href),
+            pdfLink: this.resolveRbiUrl(pdfHref),
           });
-          const pdfBuffer = Buffer.from(pdfRes.data);
-          if (!pdfBuffer.subarray(0, 1024).toString('latin1').includes('%PDF-')) {
-            this.logger.warn(
-              `[NotificationUser] Skipped blocked/invalid PDF for "${item.title}" (${pdfBuffer.length} bytes).`,
-            );
+        });
+
+        this.logger.log(`[RBI WhatsNew] ${year}-${String(month).padStart(2, '0')}: parsed ${items.length} notification cards.`);
+
+        // Process oldest-first so DB IDs stay chronological
+        for (const item of items.reverse()) {
+          const parsedDate = new Date(item.dateText);
+          if (isNaN(parsedDate.getTime())) continue;
+          const isoDate = `${parsedDate.getFullYear()}-${String(parsedDate.getMonth() + 1).padStart(2, '0')}-${String(parsedDate.getDate()).padStart(2, '0')}`;
+
+          const normTitle = normalizeTitle(item.title);
+          const normDetailUrl = item.detailLink.trim().toLowerCase();
+          const remotePdfName = (item.pdfLink.split('?')[0].split('/').pop() || '').toLowerCase();
+
+          if (
+            existingTitles.has(normTitle) ||
+            existingUrls.has(normDetailUrl) ||
+            (remotePdfName && existingPdfKeys.has(remotePdfName))
+          ) {
+            skipped++;
             continue;
           }
 
-          await this.circularsService.createWithFiles(
-            {
-              authority_id: authority.id,
-              reference_no: null,
-              title: item.title,
-              published_date: isoDate,
-              description: 'Automated scrape from RBI Notifications page',
-              portal_website: item.detailLink,
-              is_withdrawn: false,
-            },
-            [
-              {
-                buffer: pdfBuffer,
-                filename: item.pdfLink.split('/').pop() || 'notification.pdf',
-                mimetype: 'application/pdf',
+          try {
+            const pdfRes = await axios.get(item.pdfLink, {
+              responseType: 'arraybuffer',
+              timeout: 45000,
+              headers: {
+                ...this.rbiBrowserHeaders,
+                Accept: 'application/pdf,application/octet-stream,*/*;q=0.8',
+                Referer: item.detailLink,
               },
-            ],
-          );
+            });
+            const pdfBuffer = Buffer.from(pdfRes.data);
+            if (!pdfBuffer.subarray(0, 1024).toString('latin1').includes('%PDF-')) {
+              this.logger.warn(
+                `[RBI WhatsNew] Skipped invalid PDF for "${item.title}" (${pdfBuffer.length} bytes).`,
+              );
+              continue;
+            }
 
-          existingTitles.add(normTitle);
-          existingUrls.add(normDetailUrl);
-          if (remotePdfName) existingPdfKeys.add(remotePdfName);
-          if (!newestDate || parsedDate > newestDate) {
-            newestDate = parsedDate;
+            await this.circularsService.createWithFiles(
+              {
+                authority_id: authority.id,
+                reference_no: undefined,
+                title: item.title,
+                published_date: isoDate,
+                description: 'Automated scrape from RBI whats-new notifications feed',
+                portal_website: item.detailLink,
+                is_withdrawn: false,
+              },
+              [
+                {
+                  buffer: pdfBuffer,
+                  filename: remotePdfName || 'notification.pdf',
+                  mimetype: 'application/pdf',
+                },
+              ],
+            );
+
+            existingTitles.add(normTitle);
+            existingUrls.add(normDetailUrl);
+            if (remotePdfName) existingPdfKeys.add(remotePdfName);
+            if (!newestDate || parsedDate > newestDate) {
+              newestDate = parsedDate;
+            }
+            added++;
+            this.logger.log(`[RBI WhatsNew] Added new RBI notification (${isoDate}): ${item.title}`);
+          } catch (err: any) {
+            this.logger.warn(`[RBI WhatsNew] Failed for "${item.title}": ${err?.message}`);
           }
-          added++;
-          this.logger.log(`[NotificationUser] Added new RBI notification (${isoDate}): ${item.title}`);
-        } catch (err: any) {
-          this.logger.warn(`[NotificationUser] Failed for "${item.title}": ${err?.message}`);
         }
+      } catch (err: any) {
+        this.logger.warn(`[RBI WhatsNew] Failed to fetch ${feedUrl}: ${err?.message || err}`);
       }
-
-      if (newestDate) {
-        const stateRow = await this.db.findOne(
-          `SELECT last_processed_date FROM scraper_state WHERE authority_name = $1`,
-          ['RBI'],
-        );
-        const currentLast = stateRow?.last_processed_date ? new Date(stateRow.last_processed_date) : null;
-        if (!currentLast || newestDate > currentLast) {
-          const newestIso = `${newestDate.getFullYear()}-${String(newestDate.getMonth() + 1).padStart(2, '0')}-${String(newestDate.getDate()).padStart(2, '0')}`;
-          await this.db.query(
-            `INSERT INTO scraper_state (authority_name, last_processed_date)
-             VALUES ('RBI', $1)
-             ON CONFLICT (authority_name)
-             DO UPDATE SET last_processed_date = $1, updated_at = CURRENT_TIMESTAMP`,
-            [newestIso],
-          );
-          this.logger.log(`[NotificationUser] Updated scraper_state for RBI to ${newestIso}.`);
-        }
-      }
-
-      this.logger.log(`[NotificationUser] Complete — added: ${added}, skipped duplicates: ${skipped}.`);
-    } catch (err: any) {
-      this.logger.error(`[NotificationUser] Scrape failed: ${err?.message}`);
     }
 
+    if (newestDate) {
+      const stateRow = await this.db.findOne(
+        `SELECT last_processed_date FROM scraper_state WHERE authority_name = $1`,
+        ['RBI'],
+      );
+      const currentLast = stateRow?.last_processed_date ? new Date(stateRow.last_processed_date) : null;
+      if (!currentLast || newestDate > currentLast) {
+        const newestIso = `${newestDate.getFullYear()}-${String(newestDate.getMonth() + 1).padStart(2, '0')}-${String(newestDate.getDate()).padStart(2, '0')}`;
+        await this.db.query(
+          `INSERT INTO scraper_state (authority_name, last_processed_date)
+           VALUES ('RBI', $1)
+           ON CONFLICT (authority_name)
+           DO UPDATE SET last_processed_date = $1, updated_at = CURRENT_TIMESTAMP`,
+          [newestIso],
+        );
+        this.logger.log(`[RBI WhatsNew] Updated scraper_state for RBI to ${newestIso}.`);
+      }
+    }
+
+    this.logger.log(`[RBI WhatsNew] Complete — added: ${added}, skipped duplicates: ${skipped}.`);
     return { added, skipped };
   }
 

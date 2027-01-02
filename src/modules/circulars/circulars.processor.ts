@@ -7,6 +7,7 @@ import { Job } from 'bullmq';
 import { StorageService } from '../../core/storage/storage.service';
 import { PdfService } from '../../core/pdf/pdf.service';
 import { AiService } from '../../core/ai/ai.service';
+import { evaluateCircularApplicability } from '../bank-profile/applicability.util';
 import { DatabaseService } from '../../core/database/database.service';
 
 @Processor('circulars', { 
@@ -121,6 +122,37 @@ export class CircularsProcessor extends WorkerHost {
             extractedData.category || null
           ]
         );
+
+        // Auto-evaluate applicability against active Bank Profile (UCB tier, DCCB, Credit Society, etc.)
+        try {
+          const profileRes = await this.db.query(`SELECT * FROM bank_profile WHERE id = 1 LIMIT 1`);
+          if (profileRes.rows.length > 0) {
+            const authRes = await this.db.query(
+              `SELECT a.name FROM circular c LEFT JOIN authority a ON a.id = c.authority_id WHERE c.id = $1`,
+              [data.circularId],
+            );
+            const appRes = evaluateCircularApplicability(profileRes.rows[0], {
+              category: extractedData.category,
+              title: finalTitle,
+              authority_name: authRes.rows[0]?.name || null,
+            });
+            await this.db.query(
+              `UPDATE circular
+               SET is_applicable = $1,
+                   applicability_reason = $2,
+                   applicability_source = 'AUTO'
+               WHERE id = $3 AND COALESCE(applicability_source, 'AUTO') <> 'MANUAL_LOCK'`,
+              [appRes.is_applicable, appRes.reason, data.circularId],
+            );
+            await this.logProgress(
+              data.circularId,
+              'PROCESSING',
+              `Auto-applicability: ${appRes.is_applicable ? 'APPLICABLE' : 'NOT APPLICABLE'} — ${appRes.reason}`,
+            );
+          }
+        } catch (appErr: any) {
+          this.logger.warn(`Auto-applicability skipped for circular #${data.circularId}: ${appErr?.message || appErr}`);
+        }
         
         await this.db.query(
           `UPDATE circular_file SET processing_time_ms = $1 WHERE circular_id = $2 AND file_name = $3`,

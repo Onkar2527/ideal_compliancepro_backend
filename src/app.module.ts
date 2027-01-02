@@ -31,6 +31,8 @@ import { MasterBulkUploadModule } from './modules/master-bulk-upload/master-bulk
 import { TranslationModule } from './modules/translation/translation.module';
 import { HolidaysModule } from './modules/holidays/holidays.module';
 import { ObligationsModule } from './modules/obligations/obligations.module';
+import { BankProfileModule } from './modules/bank-profile/bank-profile.module';
+import { ComplianceCalendarModule } from './modules/compliance-calendar/compliance-calendar.module';
 
 @Module({
   imports: [
@@ -75,7 +77,9 @@ import { ObligationsModule } from './modules/obligations/obligations.module';
     MasterBulkUploadModule,
     TranslationModule,
     HolidaysModule,
-    ObligationsModule
+    ObligationsModule,
+    BankProfileModule,
+    ComplianceCalendarModule
   ],
   controllers: [AppController],
   providers: [
